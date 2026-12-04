@@ -1,5 +1,11 @@
 # preact-devtools-overlay
 
+## 0.1.1
+
+### Patch Changes
+
+- [#40](https://github.com/JoviDeCroock/preact-devtools-overlay/pull/40) [`2b2f181`](https://github.com/JoviDeCroock/preact-devtools-overlay/commit/2b2f181785cb1aae1fc44cc42c5ecfe7f1df75a9) Thanks [@JoviDeCroock](https://github.com/JoviDeCroock)! - The browser bundles no longer contain the absolute path of the machine that built them, and building the same commit twice gives the same files (CSS module class names and their order no longer depend on the build location).
+
 ## 0.1.0
 
 ### Minor Changes
