@@ -48,6 +48,23 @@ button:focus-visible {
 	outline-offset: -2px;
 }
 
+:host([embedded]) {
+	position: relative;
+	display: block;
+	width: 100%;
+	height: 100%;
+	z-index: auto;
+}
+
+:host([embedded]) .drawer {
+	position: absolute;
+	inset: 0;
+	height: auto;
+	z-index: auto;
+	border-top: 0;
+	box-shadow: none;
+}
+
 .launcher {
 	position: fixed;
 	z-index: var(--pdo-z);

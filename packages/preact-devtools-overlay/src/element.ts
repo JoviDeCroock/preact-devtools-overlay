@@ -1,6 +1,7 @@
 /**
  * `<preact-devtools-overlay>`: a floating launcher + resizable drawer that
- * hosts both devtools UIs, each in its own nested shadow root so their
+ * hosts both devtools UIs (or, with `embedded`, a panel that fills its
+ * container, e.g. a Vite DevTools dock), each in its own nested shadow root so their
  * global resets and theme variables can't collide with each other or with
  * the host page.
  *
@@ -74,11 +75,13 @@ const BaseElement: typeof HTMLElement =
 		: HTMLElement;
 
 export class PreactDevtoolsOverlay extends BaseElement {
-	static observedAttributes = ["open", "tab", "position"];
+	static observedAttributes = ["open", "tab", "position", "embedded"];
 
 	#shadow: ShadowRoot;
 	#drawer!: HTMLElement;
 	#launcher!: HTMLButtonElement;
+	#handle!: HTMLElement;
+	#close!: HTMLButtonElement;
 	#tabButtons = new Map<OverlayTab, HTMLButtonElement>();
 	#paneHosts = new Map<OverlayTab, HTMLElement>();
 	#preactPane: PreactPane | null = null;
@@ -114,6 +117,18 @@ export class PreactDevtoolsOverlay extends BaseElement {
 	}
 	set tab(value: OverlayTab) {
 		this.setAttribute("tab", value);
+	}
+
+	/**
+	 * Fill the parent element instead of floating over the page: no launcher,
+	 * no resize handle or close button, and always open. For hosting the
+	 * panel inside another devtools UI. Reflects `embedded`.
+	 */
+	get embedded(): boolean {
+		return this.hasAttribute("embedded");
+	}
+	set embedded(value: boolean) {
+		this.toggleAttribute("embedded", !!value);
 	}
 
 	/** Corner the launcher button sits in. Reflects `position`. */
@@ -174,6 +189,7 @@ export class PreactDevtoolsOverlay extends BaseElement {
 
 		const onKeyDown = (e: KeyboardEvent) => {
 			// Alt+Shift+D. Use `code`, as Option changes `key` on macOS.
+			if (this.embedded) return;
 			if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === "KeyD") {
 				e.preventDefault();
 				this.toggle();
@@ -240,6 +256,7 @@ export class PreactDevtoolsOverlay extends BaseElement {
 		handle.setAttribute("aria-orientation", "horizontal");
 		handle.setAttribute("aria-label", "Resize devtools");
 		this.#setupResize(handle);
+		this.#handle = handle;
 
 		const bar = document.createElement("header");
 		bar.className = "bar";
@@ -277,6 +294,7 @@ export class PreactDevtoolsOverlay extends BaseElement {
 		close.setAttribute("aria-label", "Close Preact Devtools");
 		close.innerHTML = CLOSE_ICON;
 		close.addEventListener("click", () => (this.open = false));
+		this.#close = close;
 
 		bar.append(brand, tablist, close);
 
@@ -331,10 +349,14 @@ export class PreactDevtoolsOverlay extends BaseElement {
 
 	#sync() {
 		if (!this.#drawer) return;
-		const open = this.open;
+		const embedded = this.embedded;
+		const open = embedded || this.open;
 		const tab = this.tab;
 
 		this.#drawer.hidden = !open;
+		this.#launcher.hidden = embedded;
+		this.#handle.hidden = embedded;
+		this.#close.hidden = embedded;
 		this.#launcher.setAttribute("aria-expanded", String(open));
 		this.#launcher.dataset.position = this.position;
 		for (const [id, btn] of this.#tabButtons) {
@@ -345,7 +367,9 @@ export class PreactDevtoolsOverlay extends BaseElement {
 		}
 
 		if (!this.isConnected) return;
-		writeState({ open, tab });
+		// An embedded panel is always open: don't make the floating one open
+		// on the next load too.
+		writeState(embedded ? { tab } : { open, tab });
 		if (open) this.#ensurePane(tab);
 	}
 

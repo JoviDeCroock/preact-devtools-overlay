@@ -20,6 +20,11 @@ export interface MountOverlayOptions {
 	position?: OverlayPosition;
 	/** Element to append the overlay to. Defaults to `document.body`. */
 	parent?: Element;
+	/**
+	 * Fill `parent` instead of floating over the page (no launcher, always
+	 * open), e.g. inside another devtools UI. Defaults to `false`.
+	 */
+	embedded?: boolean;
 	/** Custom element tag name. Defaults to `"preact-devtools-overlay"`. */
 	tagName?: string;
 }
@@ -39,13 +44,17 @@ export function mountOverlay(
 	const tagName = options.tagName ?? "preact-devtools-overlay";
 	defineOverlayElement(tagName);
 
-	let el = document.querySelector(tagName) as PreactDevtoolsOverlay | null;
+	const parent = options.parent ?? document.body;
+	// An embedded panel belongs to its parent (which may be in a shadow root);
+	// the floating one is a singleton per document.
+	let el = (options.embedded ? parent : document).querySelector(tagName) as PreactDevtoolsOverlay | null;
 	if (!el) {
 		el = document.createElement(tagName) as PreactDevtoolsOverlay;
+		if (options.embedded) el.embedded = true;
 		if (options.tab) el.setAttribute("tab", options.tab);
 		if (options.position) el.setAttribute("position", options.position);
 		if (options.open !== undefined) el.open = options.open;
-		(options.parent ?? document.body).appendChild(el);
+		parent.appendChild(el);
 	}
 	return el;
 }

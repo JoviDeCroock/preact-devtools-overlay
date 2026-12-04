@@ -13,7 +13,9 @@ export default {
 };
 ```
 
-Open it with the Preact button in the corner or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>.
+Open it with the Preact button in the corner or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>. With
+[Vite DevTools](https://github.com/vitejs/devtools) on (`devtools: true`), it's
+a "Preact" entry in its dock instead.
 
 Entry points:
 

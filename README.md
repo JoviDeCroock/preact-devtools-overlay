@@ -77,8 +77,35 @@ preactDevtoolsOverlay({
 	// false to only install the hooks (the agent API keeps working),
 	// or the initial UI state. `?devtools=off` in the URL also skips the UI.
 	overlay: { open: false, tab: "components", position: "bottom-right" },
+	// With Vite DevTools on, show the panel in its dock instead of the
+	// floating launcher (see below). Default: true
+	viteDevTools: true,
 });
 ```
+
+### Vite DevTools
+
+With [Vite DevTools](https://github.com/vitejs/devtools) enabled (Vite 8.3+),
+the panel shows up as a **Preact** entry in its dock instead of as a floating
+launcher:
+
+```sh
+pnpm add -D @vitejs/devtools
+```
+
+```ts
+// vite.config.ts
+export default defineConfig({
+	devtools: true,
+	plugins: [preact({ devToolsEnabled: false }), preactDevtoolsOverlay()],
+});
+```
+
+It's the same Components, Signals and Insights panel, and the agent API and
+MCP server work the same. The entry is only shown in the dock inside your app,
+not in the standalone DevTools window, because it inspects the live page. Pass
+`viteDevTools: false` to keep the floating launcher. Vite DevTools is
+experimental, and its plugin API can still change between versions.
 
 ## Agent API
 
@@ -232,10 +259,14 @@ const overlay = mountOverlay({ open: true, tab: "signals" });
 overlay.toggle();
 ```
 
+Pass `embedded: true` (and a `parent`) to `mountOverlay()`, or set the
+`embedded` attribute, to make the panel fill its parent element instead of
+floating over the page, for example inside another devtools UI.
+
 `<preact-devtools-overlay>` can also be used as plain HTML once
 `defineOverlayElement()` has been called. It supports the `open`, `tab`
-(`components` | `signals` | `insights`) and `position` (`bottom-right` | `bottom-left` |
-`top-right` | `top-left`) attributes and exposes `launcher` and `drawer` CSS
+(`components` | `signals` | `insights`), `position` (`bottom-right` | `bottom-left` |
+`top-right` | `top-left`) and `embedded` attributes and exposes `launcher` and `drawer` CSS
 parts.
 
 ## How it works
