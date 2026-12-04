@@ -8,6 +8,7 @@
  */
 import {
 	EVENTS,
+	HEARTBEAT_MS,
 	MUTATING_METHODS,
 	isBridgeMethod,
 	type BridgeRequest,
@@ -27,6 +28,8 @@ export interface BridgeOptions {
 	allowUpdate?: boolean;
 }
 
+const hmr = { count: 0, files: [] as string[] };
+
 export function tabState(): TabState {
 	return {
 		url: location.href,
@@ -34,6 +37,7 @@ export function tabState(): TabState {
 		visible: document.visibilityState === "visible",
 		focused: document.hasFocus(),
 		top: window.top === window,
+		...(hmr.count ? { hmr: { count: hmr.count, files: hmr.files } } : {}),
 	};
 }
 
@@ -99,10 +103,10 @@ export function connectBridge(hot: HotChannel, options: BridgeOptions = {}): voi
 	connected = true;
 
 	let last = "";
-	const report = (event: string) => {
+	const report = (event: string, always = false) => {
 		const state = tabState();
 		const key = JSON.stringify(state);
-		if (event === EVENTS.state && key === last) return;
+		if (event === EVENTS.state && key === last && !always) return;
 		last = key;
 		hot.send(event, state);
 	};
@@ -120,7 +124,19 @@ export function connectBridge(hot: HotChannel, options: BridgeOptions = {}): voi
 		window.addEventListener(type, update);
 	}
 	document.addEventListener("visibilitychange", update);
-	// Client-side navigations that don't fire events (pushState) and title
-	// changes are picked up with every answer, and on this slow poll.
-	setInterval(update, 5000);
+	// Which edits this page runs: the server compares it with the files it
+	// saw change.
+	hot.on("vite:afterUpdate", (payload: { updates?: Array<{ path?: unknown }> } | undefined) => {
+		hmr.count++;
+		hmr.files = (payload?.updates ?? [])
+			.map(u => (typeof u.path === "string" ? u.path : ""))
+			.filter(Boolean)
+			.slice(0, 10);
+		update();
+	});
+	// A heartbeat: the server tells a page whose main thread is blocked (a
+	// render loop, a long task) from one that is slow to answer. It also
+	// picks up client-side navigations that don't fire events (pushState) and
+	// title changes.
+	setInterval(() => report(EVENTS.state, true), HEARTBEAT_MS);
 }

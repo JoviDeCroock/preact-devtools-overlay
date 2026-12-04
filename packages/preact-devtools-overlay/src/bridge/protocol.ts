@@ -74,6 +74,8 @@ export interface TabState {
 	focused: boolean;
 	/** `false` inside an iframe. */
 	top: boolean;
+	/** HMR updates the page applied since it loaded, and the files of the last one. */
+	hmr?: { count: number; files: string[] };
 }
 
 /** A connected tab, as listed by `GET /__preact-devtools-overlay/tabs`. */
@@ -82,9 +84,21 @@ export interface TabInfo extends TabState {
 	/** ms since epoch (server clock) the tab was last seen focused or visible. */
 	lastActive: number;
 	connectedAt: number;
+	/** ms since epoch (server clock) of the tab's last message. Tabs check in every 2s while their main thread runs. */
+	lastSeen: number;
+	/** When (server clock) the tab applied its last HMR update, and the files. */
+	lastUpdate?: { at: number; files: string[] };
+	/**
+	 * The last source file the dev server saw change after the tab's last
+	 * update (or after it connected). The tab may not run that edit yet.
+	 */
+	unapplied?: { file: string; at: number };
 	/** The tab requests go to when no `tab` is given. */
 	default: boolean;
 }
+
+/** How often a tab checks in, in ms. */
+export const HEARTBEAT_MS = 2000;
 
 export interface BridgeRequest {
 	id: number;
@@ -116,4 +130,44 @@ export interface ServerInfo {
 	/** Vite root. */
 	root: string;
 	version: string;
+}
+
+export function seconds(ms: number): string {
+	return ms < 1000 ? `${ms}ms` : `${Math.round(ms / 100) / 10}s`;
+}
+
+export function ago(ms: number): string {
+	const s = Math.max(0, ms) / 1000;
+	if (s < 1) return "just now";
+	if (s < 90) return `${Math.round(s)}s ago`;
+	if (s < 5400) return `${Math.round(s / 60)}min ago`;
+	return `${Math.round(s / 3600)}h ago`;
+}
+
+/**
+ * Why a tab may not have answered, from what the server knows: when it last
+ * checked in, which edit it last applied, and edits it hasn't.
+ */
+export function tabHealth(tab: TabInfo, now: number = Date.now()): { blocked: boolean; text: string } {
+	const silent = now - tab.lastSeen;
+	// Hidden tabs' timers are throttled (once a minute in Chrome).
+	const blocked = tab.visible && silent > HEARTBEAT_MS * 2.5;
+	const parts = [
+		blocked
+			? `It was last heard from ${ago(silent)} (it checks in every ${HEARTBEAT_MS / 1000}s), so its main thread looks blocked: a render loop, a long task or a debugger pause.`
+			: !tab.visible && silent > HEARTBEAT_MS * 2.5
+				? `It is hidden and was last heard from ${ago(silent)}: browsers throttle background tabs. Bring it to the front, or open the page in a visible tab.`
+				: `It still checks in (last ${ago(silent)}), so it is busy, not frozen.`,
+	];
+	parts.push(
+		tab.lastUpdate
+			? `Its last HMR update was ${tab.lastUpdate.files.join(", ") || "(unknown file)"}, ${ago(now - tab.lastUpdate.at)}.`
+			: `It has applied no HMR update since it loaded ${ago(now - tab.connectedAt)}.`,
+	);
+	if (tab.unapplied) {
+		parts.push(
+			`The dev server saw ${tab.unapplied.file} change ${ago(now - tab.unapplied.at)}, after that: if this page imports it, it doesn't run that edit yet.`,
+		);
+	}
+	return { blocked, text: parts.join(" ") };
 }

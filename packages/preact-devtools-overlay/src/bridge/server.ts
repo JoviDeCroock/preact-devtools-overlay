@@ -19,6 +19,7 @@
  */
 import crypto from "node:crypto";
 import os from "node:os";
+import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ViteDevServer } from "vite";
@@ -28,6 +29,8 @@ import {
 	MUTATING_METHODS,
 	TABS_PATH,
 	isBridgeMethod,
+	seconds,
+	tabHealth,
 	type BridgeMethod,
 	type BridgeResponse,
 	type ServerInfo,
@@ -36,7 +39,7 @@ import {
 } from "./protocol.js";
 import { removeServerInfo, serverInfoPath, writeServerInfo } from "./info.js";
 
-export { removeServerInfo, serverInfoPath, writeServerInfo };
+export { removeServerInfo, serverInfoPath, tabHealth, writeServerInfo };
 
 export interface AgentBridgeOptions {
 	/**
@@ -78,6 +81,8 @@ interface Tab {
 	state: TabState;
 	lastActive: number;
 	connectedAt: number;
+	lastSeen: number;
+	lastUpdate?: { at: number; files: string[] };
 }
 
 type Answer = BridgeResponse | { id: number; ok: false; error: string; status: number };
@@ -109,12 +114,23 @@ function safeEqual(a: string, b: string): boolean {
 function normalizeState(data: unknown): TabState | null {
 	if (!data || typeof data !== "object") return null;
 	const d = data as Record<string, unknown>;
+	const hmr = d.hmr as { count?: unknown; files?: unknown } | undefined;
 	return {
 		url: typeof d.url === "string" ? d.url.slice(0, 2048) : "",
 		title: typeof d.title === "string" ? d.title.slice(0, 256) : "",
 		visible: d.visible === true,
 		focused: d.focused === true,
 		top: d.top !== false,
+		...(hmr && typeof hmr === "object" && typeof hmr.count === "number" && Number.isFinite(hmr.count)
+			? {
+					hmr: {
+						count: hmr.count,
+						files: Array.isArray(hmr.files)
+							? hmr.files.filter((f): f is string => typeof f === "string").slice(0, 10).map(f => f.slice(0, 512))
+							: [],
+					},
+				}
+			: {}),
 	};
 }
 
@@ -122,6 +138,8 @@ function normalizeState(data: unknown): TabState | null {
 export class TabRegistry<C = unknown> {
 	private tabs = new Map<C, Tab & { client: C }>();
 	private nextId = 1;
+	/** The last source file the dev server saw change. */
+	private change: { file: string; at: number } | null = null;
 
 	constructor(private now: () => number = Date.now) {}
 
@@ -129,10 +147,14 @@ export class TabRegistry<C = unknown> {
 		const now = this.now();
 		let tab = this.tabs.get(client);
 		if (!tab) {
-			tab = { id: String(this.nextId++), client, state, lastActive: now, connectedAt: now } as Tab & { client: C };
+			tab = { id: String(this.nextId++), client, state, lastActive: now, connectedAt: now, lastSeen: now } as Tab & {
+				client: C;
+			};
 			this.tabs.set(client, tab);
 		}
 		const wasVisible = tab.state.visible;
+		if (state.hmr && state.hmr.count !== tab.state.hmr?.count) tab.lastUpdate = { at: now, files: state.hmr.files };
+		tab.lastSeen = now;
 		tab.state = state;
 		// Gaining focus, or becoming visible, counts as activity.
 		if (state.focused || (state.visible && !wasVisible)) tab.lastActive = now;
@@ -141,6 +163,25 @@ export class TabRegistry<C = unknown> {
 
 	get(client: C) {
 		return this.tabs.get(client);
+	}
+
+	/** The dev server saw `file` change. */
+	noteChange(file: string) {
+		this.change = { file, at: this.now() };
+	}
+
+	info(tab: Tab, isDefault = false): TabInfo {
+		const since = tab.lastUpdate?.at ?? tab.connectedAt;
+		return {
+			id: tab.id,
+			...tab.state,
+			lastActive: tab.lastActive,
+			connectedAt: tab.connectedAt,
+			lastSeen: tab.lastSeen,
+			...(tab.lastUpdate ? { lastUpdate: tab.lastUpdate } : {}),
+			...(this.change && this.change.at > since ? { unapplied: this.change } : {}),
+			default: isDefault,
+		};
 	}
 
 	remove(client: C) {
@@ -175,14 +216,7 @@ export class TabRegistry<C = unknown> {
 	}
 
 	list(): TabInfo[] {
-		const list = this.sorted();
-		return list.map((t, i) => ({
-			id: t.id,
-			...t.state,
-			lastActive: t.lastActive,
-			connectedAt: t.connectedAt,
-			default: i === 0,
-		}));
+		return this.sorted().map((t, i) => this.info(t, i === 0));
 	}
 }
 
@@ -274,7 +308,9 @@ export interface AgentBridge {
 	close(): void;
 }
 
-type DevServerLike = Pick<ViteDevServer, "config" | "middlewares" | "ws" | "httpServer">;
+type DevServerLike = Pick<ViteDevServer, "config" | "middlewares" | "ws" | "httpServer"> & {
+	watcher?: { on(event: "change", cb: (file: string) => void): unknown; off?(event: "change", cb: (file: string) => void): unknown };
+};
 
 const UPDATE_DISABLED = (method: string) =>
 	`${method}() changes app state and is disabled over the bridge. Enable it with preactDevtoolsOverlay({ agentBridge: { allowUpdate: true } }).`;
@@ -408,6 +444,14 @@ export function setupAgentBridge(
 	};
 	ws.on("connection", onConnection);
 
+	// Edits, to tell a tab that doesn't run the latest one yet.
+	const onChange = (file: string) => {
+		if (/[\\/](node_modules|\.git)[\\/]/.test(file)) return;
+		const rel = path.relative(root, file);
+		tabs.noteChange(rel && !rel.startsWith("..") ? rel.split(path.sep).join("/") : file);
+	};
+	server.watcher?.on("change", onChange);
+
 	const summary = (tab: Tab) => ({ id: tab.id, url: tab.state.url, title: tab.state.title });
 
 	async function call(
@@ -447,11 +491,28 @@ export function setupAgentBridge(
 		const res = await new Promise<Answer>(resolve => {
 			const timer = setTimeout(() => {
 				pending.delete(id);
+				const health = tabHealth(tabs.info(tab));
+				let next = health.blocked
+					? "Reload it once (the reload tool, or refresh it in the browser) before inspecting further."
+					: "";
+				// A reload the page can't run: Vite's own full-reload message is
+				// handled by its HMR client, which needs the main thread too, but not
+				// the agent API.
+				if (method === "reload") {
+					try {
+						if (tab.client.socket.readyState === WS_OPEN) {
+							tab.client.socket.send(JSON.stringify({ type: "full-reload", path: "*" }));
+							next = "Sent Vite's full-reload to the page instead: a page whose main thread is blocked only handles it once the thread is free. If no new tab connects, refresh it in the browser.";
+						}
+					} catch {
+						// Reported below.
+					}
+				}
 				resolve({
 					id,
 					ok: false,
 					status: 504,
-					error: `Tab ${tab.id} (${tab.state.url}) didn't answer within ${callTimeout}ms. Is it paused in the debugger, frozen in the background, or still loading?`,
+					error: `Tab ${tab.id} (${tab.state.url}) didn't answer ${method} within ${seconds(callTimeout)}. ${health.text}${next ? ` ${next}` : ""}`,
 				});
 			}, callTimeout);
 			pending.set(id, { tab, resolve, timer });
@@ -579,6 +640,7 @@ export function setupAgentBridge(
 		}
 		pending.clear();
 		ws.off?.("connection", onConnection);
+		server.watcher?.off?.("change", onChange);
 	};
 
 	if (server.httpServer) {

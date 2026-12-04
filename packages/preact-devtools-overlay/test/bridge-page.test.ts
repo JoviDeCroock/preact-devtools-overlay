@@ -120,4 +120,27 @@ describe("bridge page side", () => {
 			[EVENTS.state, expect.objectContaining({ title: "Changed" })],
 		]);
 	});
+
+	it("reports the HMR updates it applied, and checks in every 2s", async () => {
+		vi.useFakeTimers();
+		try {
+			const { connectBridge } = await load();
+			fakeApi();
+			const listeners = new Map<string, (data: any) => void>();
+			const sent: Array<[string, any]> = [];
+			connectBridge({
+				send: (event: string, data: unknown) => sent.push([event, data]),
+				on: (event: string, cb: (data: any) => void) => listeners.set(event, cb),
+			});
+			expect(sent[0][1]).not.toHaveProperty("hmr");
+			listeners.get("vite:afterUpdate")!({ type: "update", updates: [{ type: "js-update", path: "/src/Cart.tsx" }] });
+			expect(sent.at(-1)).toEqual([EVENTS.state, expect.objectContaining({ hmr: { count: 1, files: ["/src/Cart.tsx"] } })]);
+			const before = sent.length;
+			// Unchanged state is sent anyway: it's the heartbeat.
+			vi.advanceTimersByTime(4000);
+			expect(sent.length).toBe(before + 2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

@@ -54,7 +54,9 @@ function setup(options: AgentBridgeOptions = {}, serverConfig: Record<string, un
 		address: (): AddressInfo => ({ address: "127.0.0.1", port: 5173, family: "IPv4" }),
 	});
 	const warn = vi.fn();
+	const watcher = new EventEmitter();
 	const server = {
+		watcher,
 		config: { root, logger: { warn }, server: serverConfig },
 		middlewares: { use: (fn: unknown) => (middleware = fn) },
 		ws: { on: (event: string, fn: any) => event === "connection" && connectionListeners.push(fn), off() {} },
@@ -67,7 +69,7 @@ function setup(options: AgentBridgeOptions = {}, serverConfig: Record<string, un
 		for (const fn of connectionListeners) fn(socket, { socket: { remoteAddress }, headers: origin ? { origin } : {} });
 		return socket;
 	};
-	return { root, bridge, connect, warn, httpServer };
+	return { root, bridge, connect, warn, httpServer, watcher };
 }
 
 /** Runs the middleware behind a real HTTP server on 127.0.0.1. */
@@ -299,7 +301,68 @@ describe("setupAgentBridge()", () => {
 		connect().hello();
 		const res = await bridge.call("getTree", []);
 		expect(res.status).toBe(504);
-		expect((res.body as any).error).toContain("didn't answer within 30ms");
+		expect((res.body as any).error).toContain("didn't answer getTree within 30ms");
+	});
+
+	describe("a tab that doesn't answer", () => {
+		afterEach(() => vi.useRealTimers());
+
+		it("says it looks blocked, and which edit it hasn't applied", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(1_000_000);
+			const { bridge, connect, watcher, root } = track(setup({ timeout: 30 }));
+			const socket = connect();
+			socket.hello();
+			vi.setSystemTime(1_001_000);
+			watcher.emit("change", path.join(root, "src", "Cart.tsx"));
+			watcher.emit("change", path.join(root, "node_modules", "x", "index.js"));
+			vi.setSystemTime(1_020_000);
+			const res = await bridge.call("getTree", []);
+			const error = (res.body as any).error as string;
+			expect(error).toContain("It was last heard from 20s ago (it checks in every 2s), so its main thread looks blocked");
+			expect(error).toContain("It has applied no HMR update since it loaded 20s ago.");
+			expect(error).toContain("The dev server saw src/Cart.tsx change 19s ago, after that");
+			expect(error).toContain("Reload it once");
+			expect(bridge.tabs.list()[0]).toMatchObject({ lastSeen: 1_000_000, unapplied: { file: "src/Cart.tsx", at: 1_001_000 } });
+
+			// The page applies the update: nothing left unapplied.
+			socket.message(EVENTS.state, { ...socket.state, hmr: { count: 1, files: ["/src/Cart.tsx"] } });
+			expect(bridge.tabs.list()[0]).toMatchObject({ lastSeen: 1_020_000, lastUpdate: { at: 1_020_000, files: ["/src/Cart.tsx"] } });
+			expect(bridge.tabs.list()[0].unapplied).toBeUndefined();
+			const busy = ((await bridge.call("getTree", [])).body as any).error as string;
+			expect(busy).toContain("It still checks in (last just now), so it is busy, not frozen.");
+			expect(busy).toContain("Its last HMR update was /src/Cart.tsx, just now.");
+			expect(busy).not.toContain("Reload it once");
+		});
+
+		it("doesn't call a hidden tab blocked: browsers throttle it", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(1_000_000);
+			const { bridge, connect } = track(setup({ timeout: 30 }));
+			connect().hello({ visible: false });
+			vi.setSystemTime(1_030_000);
+			const error = ((await bridge.call("getTree", [])).body as any).error as string;
+			expect(error).toContain("It is hidden and was last heard from 30s ago: browsers throttle background tabs.");
+		});
+
+		it("sends Vite's full-reload when the page can't answer reload", async () => {
+			const { bridge, connect } = track(setup({ timeout: 30, allowUpdate: true }));
+			const socket = connect();
+			socket.hello();
+			const res = await bridge.call("reload", []);
+			expect(res.status).toBe(504);
+			expect((res.body as any).error).toContain("Sent Vite's full-reload to the page instead");
+			expect(socket.sent.at(-1)).toEqual({ type: "full-reload", path: "*" });
+		});
+
+		it("ignores malformed hmr state", () => {
+			const { bridge, connect } = track(setup());
+			const socket = connect();
+			socket.hello({ hmr: { count: "x", files: [1] } as any });
+			expect(bridge.tabs.list()[0]).not.toHaveProperty("hmr");
+			socket.message(EVENTS.state, { ...socket.state, hmr: { count: 2, files: [1, "/a.ts"] } });
+			expect(bridge.tabs.list()[0].hmr).toEqual({ count: 2, files: ["/a.ts"] });
+		});
 	});
 
 	it("routes requests to the chosen tab and ignores answers from others", async () => {

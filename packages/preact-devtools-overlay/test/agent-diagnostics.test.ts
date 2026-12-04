@@ -249,6 +249,27 @@ describe("agent diagnostics", () => {
 	it("times out afterEdit when no update comes", async () => {
 		const text = (await env.api.afterEdit({ timeout: 10, settle: 5, format: "text" })) as string;
 		expect(text).toMatch(/^No HMR update within 10ms, and none since the last afterEdit/);
+		expect(text).toContain("Was the file saved");
+	});
+
+	it("names a render loop that is still running when no update comes", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		let stop = false;
+		function Spinner() {
+			const [n, setN] = hooks.useState(0);
+			hooks.useEffect(() => {
+				if (!stop) setN(n + 1);
+			});
+			return h("p", null, n);
+		}
+		preact.render(h(Spinner, null), container);
+		await wait(300);
+		const text = (await api.afterEdit({ timeout: 10, settle: 5, format: "text" })) as string;
+		stop = true;
+		await wait(20);
+		expect(text).toMatch(/A render loop is still running: Spinner #\d+ rendered \d+× in [\d.]+m?s \(\d+\/s\), still rendering\. It can hold up the update: call reload once/);
+		expect(text).not.toContain("Was the file saved");
 	});
 
 	it("lists interactive elements with selectors and owners", () => {

@@ -402,10 +402,45 @@ describe("MCP diagnostics tools", () => {
 		};
 		const { handle } = createMcpServer({ bridge: bridge as any });
 		const res: any = await handle(rpc(1, "tools/call", { name: "after_edit", arguments: { timeout: 5000 } }));
-		expect(calls[0]).toMatchObject({ method: "afterEdit", args: [{ timeout: 5000, format: "text" }], options: { timeout: 20000 } });
+		expect(calls[0]).toMatchObject({ method: "afterEdit", args: [{ timeout: 5000, format: "text" }], options: { timeout: 15000 } });
 		// The reloaded page knows it reloaded: afterEdit there reports it.
 		expect(calls[1]).toMatchObject({ method: "afterEdit", args: [{ timeout: 5000, format: "text" }] });
 		expect(res.result.content[0].text).toMatch(/^The page did a full reload after the edit \(\/src\/main\.tsx\)/);
+	}, 10_000);
+
+	it("waits 10s by default and says when the dev server saw an edit the page didn't apply", async () => {
+		const { bridge, calls } = fakeBridge({
+			afterEdit: "No HMR update within 10.0s, and none since the last afterEdit, so the page still runs the code it had.\n\nErrors since the call:\n(none)",
+			tabs: [{ id: "1", url: "http://localhost:5173/", unapplied: { file: "src/Cart.tsx", at: Date.now() - 3000 } }],
+		});
+		const { handle } = createMcpServer({ bridge });
+		const res: any = await handle(rpc(1, "tools/call", { name: "after_edit", arguments: {} }));
+		expect(calls[0].args).toEqual([{ timeout: 10000, format: "text" }]);
+		const text: string = res.result.content[0].text;
+		expect(text.split("\n")[0]).toMatch(/The dev server saw src\/Cart\.tsx change 3s ago, but this page applied no update since: call reload once/);
+		expect(text).toContain("Errors since the call:");
+	});
+
+	it("reloads through Vite's full-reload when the page doesn't answer", async () => {
+		let listed = 0;
+		const calls: string[] = [];
+		const bridge = {
+			async call(method: string) {
+				calls.push(method);
+				if (method === "reload") {
+					throw new Error("Tab 1 (http://localhost/) didn't answer reload within 5s. … Sent Vite's full-reload to the page instead: …");
+				}
+				return { result: "No problems found (3 renders, no errors).", tab: { id: "2", url: "http://localhost/", title: "" } };
+			},
+			async tabs() {
+				const one = { id: "1", url: "http://localhost/", title: "", visible: true, focused: true, top: true, default: true };
+				return listed++ === 0 ? [one] : [one, { ...one, id: "2" }];
+			},
+		};
+		const { handle } = createMcpServer({ bridge: bridge as any });
+		const res: any = await handle(rpc(1, "tools/call", { name: "reload", arguments: {} }));
+		expect(res.result.content[0].text).toMatch(/^The page didn't answer, so the dev server sent Vite's full-reload\. Reloaded \(now tab 2\)\.\n\nNo problems found/);
+		expect(calls).toEqual(["reload", "getProblems"]);
 	}, 10_000);
 
 	it("sends interact steps and get_renders' summary format through", async () => {

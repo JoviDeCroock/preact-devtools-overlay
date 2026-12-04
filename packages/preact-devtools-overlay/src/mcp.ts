@@ -11,7 +11,7 @@
  * 2025-11-25.
  */
 import { createBridgeClient, type BridgeClient, type BridgeClientOptions } from "./bridge/client.js";
-import type { BridgeMethod, TabInfo } from "./bridge/protocol.js";
+import { ago, type BridgeMethod, type TabInfo } from "./bridge/protocol.js";
 import { createPageOpener } from "./browser.js";
 
 /** Where the dev server keeps its URL and token, for scripts that call the bridge directly. */
@@ -180,7 +180,13 @@ function tabLine(t: TabInfo): string {
 		t.top ? "" : "iframe",
 		t.default ? "default" : "",
 	].filter(Boolean);
-	return `${t.id}  ${t.url}${t.title ? `  "${t.title}"` : ""}  (${flags.join(", ")})`;
+	const now = Date.now();
+	const notes = [
+		// Tabs check in every 2s while their main thread runs.
+		t.lastSeen && now - t.lastSeen > 5000 ? `last heard from ${ago(now - t.lastSeen)}` : "",
+		t.unapplied ? `hasn't applied the edit to ${t.unapplied.file} (${ago(now - t.unapplied.at)})` : "",
+	].filter(Boolean);
+	return `${t.id}  ${t.url}${t.title ? `  "${t.title}"` : ""}  (${flags.join(", ")})${notes.length ? `  ${notes.join("; ")}` : ""}`;
 }
 
 async function callApi(
@@ -221,21 +227,32 @@ export const TOOLS: ToolDef[] = [
 		name: "after_edit",
 		title: "Check an edit",
 		description:
-			"Call after saving a source file to verify the edit: reports the errors, renders (one line per component) and problems from the HMR update on. Updates that already landed since the last after_edit count (so saving first, then calling, is fine; several saves are reported together); otherwise it waits up to `timeout` ms for one. Also reports a Vite compile error, and a full page reload (state was reset).",
+			"Call after saving a source file to verify the edit: reports the errors, renders (one line per component) and problems from the HMR update on. Updates that already landed since the last after_edit count (so saving first, then calling, is fine; several saves are reported together); otherwise it waits up to `timeout` ms for one. Also reports a Vite compile error, and a full page reload (state was reset). If no update lands, or the page doesn't answer, it says what the dev server knows (when the page last checked in, which edits it hasn't applied): call reload once then, rather than inspecting the old page.",
 		inputSchema: schema({
-			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for an HMR update when none landed yet, in ms. Default 30000." },
+			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for an HMR update when none landed yet, in ms. Default 10000: updates usually land within a second." },
 			since: { type: "integer", description: "Report the updates after this cursor (from mark) instead of those since the last after_edit." },
 			format: FORMAT,
 		}),
 		readOnly: true,
 		async run(a, b) {
-			const timeout = int(a.timeout, "timeout") ?? 30_000;
+			const timeout = int(a.timeout, "timeout") ?? 10_000;
 			const since = int(a.since, "since");
 			const tab = str(a.tab, "tab");
 			const args = opts({ timeout, since, format: format(a) });
 			try {
-				const { result } = await b.call("afterEdit", [args], tab, { timeout: timeout + 15_000 });
-				return render(result);
+				const { result, tab: answered } = await b.call("afterEdit", [args], tab, { timeout: timeout + 10_000 });
+				const text = render(result);
+				// The page answered without an update: say whether the dev server
+				// saw an edit this page didn't take.
+				if (/^No HMR update/.test(text)) {
+					const info = (await b.tabs().catch(() => [] as TabInfo[])).find(t => t.id === answered?.id);
+					if (info?.unapplied) {
+						const first = text.indexOf("\n");
+						const note = ` The dev server saw ${info.unapplied.file} change ${ago(Date.now() - info.unapplied.at)}, but this page applied no update since: call reload once to run the current code, then check again.`;
+						return first < 0 ? text + note : text.slice(0, first) + note + text.slice(first);
+					}
+				}
+				return text;
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
 				if (!/closed before it answered/.test(message)) throw err;
@@ -320,25 +337,39 @@ export const TOOLS: ToolDef[] = [
 		name: "reload",
 		title: "Reload the page",
 		description:
-			"Reloads the tab (fresh state, e.g. after an edit HMR couldn't apply cleanly) and waits for it to come back, then returns its problems. Needs agentBridge: { allowUpdate: true }.",
+			"Reloads the tab (fresh state, e.g. after an edit HMR couldn't apply cleanly, or to drop effects and subscriptions the old code leaked) and waits for it to come back, then returns its problems. If the page is too busy to answer (a render loop), the dev server sends Vite's own full-reload instead. Needs agentBridge: { allowUpdate: true }.",
 		inputSchema: schema({}),
 		readOnly: false,
 		async run(a, b) {
 			const tabArg = str(a.tab, "tab");
-			const { tab } = await b.call("reload", [], tabArg);
+			const before = new Set((await b.tabs().catch(() => [] as TabInfo[])).map(t => t.id));
+			let url: string | undefined;
+			let note = "";
+			try {
+				({
+					tab: { url },
+				} = await b.call("reload", [], tabArg, { timeout: 5000 }));
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (!/Sent Vite's full-reload/.test(message)) throw err;
+				note = `The page didn't answer, so the dev server sent Vite's full-reload. `;
+			}
 			const end = Date.now() + 15_000;
 			await sleep(300);
 			while (Date.now() < end) {
 				const tabs = await b.tabs().catch(() => [] as TabInfo[]);
-				const back = tabs.find(t => t.id !== tab.id && t.url === tab.url) ?? tabs.find(t => t.id !== tab.id);
+				const fresh = tabs.filter(t => !before.has(t.id));
+				const back = fresh.find(t => t.url === url) ?? fresh[0];
 				if (back) {
 					await sleep(1000);
 					const { result } = await b.call("getProblems", [{ format: "text" }], back.id);
-					return `Reloaded (now tab ${back.id}).\n\n${render(result)}`;
+					return `${note}Reloaded (now tab ${back.id}).\n\n${render(result)}`;
 				}
 				await sleep(250);
 			}
-			return "The page didn't come back within 15s after the reload. Check the dev server output, then call status.";
+			return note
+				? `${note}No new tab connected within 15s: the page's main thread is probably still blocked. Refresh it in the browser (or close it and call open_page), then call get_problems.`
+				: "The page didn't come back within 15s after the reload. Check the dev server output, then call status.";
 		},
 	},
 	{

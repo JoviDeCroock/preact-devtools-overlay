@@ -1017,10 +1017,14 @@ export function createAgentApi(deps: AgentApiDeps) {
 		await settle(settleMs);
 		if (!update) {
 			const previous = deps.lastUpdate?.();
+			// A loop still rendering can hold up the update: say so first.
+			const loop = (getProblems() as Problem[]).find(p => p.kind === "render-loop" && !p.stale && / still rendering$/.test(p.title));
 			const head = [
 				`No HMR update within ${seconds(timeout)}, and none since the last afterEdit, so the page still runs the code it had.`,
 				previous ? `The last code change was [${previous.seq}] ${previous.value.kind === "full-reload" ? "full reload" : "HMR update"}: ${previous.value.files.join(", ") || "?"}, ${seconds(performance.now() - previous.value.time)} ago.` : "",
-				"Was the file saved, and is it imported by this page? If the page is stuck (a render loop, a long task), call reload.",
+				loop
+					? `${loop.title.replace(/^Render loop: /, "A render loop is still running: ")}. It can hold up the update: call reload once, then check the fix.`
+					: "Was the file saved, and is it imported by this page? If the page is stuck (a long task), call reload.",
 			]
 				.filter(Boolean)
 				.join(" ");

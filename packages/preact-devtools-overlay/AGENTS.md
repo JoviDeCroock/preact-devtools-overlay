@@ -90,6 +90,14 @@ Debugging a bug report? This loop covers most of it:
    listed separately as possibly fixed. A Vite compile error and a full
    reload (state reset) are reported as such.
 
+   If no update lands, or the page doesn't answer, don't inspect the old
+   page further: the answer says when the page last checked in (it does
+   every 2s unless its main thread is blocked, by a render loop for
+   example) and which edits the dev server saw that the page hasn't
+   applied. Reload once (the MCP `reload` tool sends Vite's own full-reload
+   when the page is too busy to answer), then check again. A reload also
+   stops effects and subscriptions the old code leaked.
+
 `getNetwork()` lists `fetch()` requests (status, content type, the line that
 made it; a JSON parse error on an HTML response points here).
 `getConsole({ level })` lists console output. `getRenders({ format: "summary" })`
