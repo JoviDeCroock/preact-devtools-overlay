@@ -365,7 +365,8 @@ pnpm build          # build the package
 pnpm dev            # watch-build the package + run the playground (/?rows=200 for a big tree)
 pnpm test           # unit tests (vitest)
 pnpm test:types     # strict consumer check of the published types
-pnpm test:e2e       # Playwright tests against the playground (Chromium + Firefox, port 5297 or $E2E_PORT)
+pnpm test:e2e       # Playwright tests against the playground (Chromium + Firefox, port 5297 or $E2E_PORT,
+                    # and inside Vite DevTools on the next port)
 pnpm use-preact 10  # after `pnpm build`: run the tests and playground on Preact 10 (or 11), as CI does
 pnpm typecheck
 pnpm changeset      # describe a user-facing change (see .changeset/README.md)

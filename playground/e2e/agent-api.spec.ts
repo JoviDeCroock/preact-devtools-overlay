@@ -86,6 +86,8 @@ test("records signal updates from page load, before any panel is open", async ({
 test("the Signals tab shows updates from before it was opened", async ({ page }) => {
 	await page.getByTestId("signal-counter").click();
 	await page.getByTestId("signal-counter").click();
+	// The overlay loads lazily after the app; the shortcut needs it mounted.
+	await expect(overlay(page).getByRole("button", { name: "Toggle Preact Devtools" })).toBeAttached();
 	await page.keyboard.press("Alt+Shift+D");
 	await overlay(page).getByRole("tab", { name: "Signals" }).click();
 	await expect(overlay(page).getByText("Updates: 2")).toBeVisible();
