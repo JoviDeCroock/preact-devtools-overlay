@@ -58,8 +58,15 @@ preactDevtoolsOverlay({
 	preactDebug: true,
 	// Name useState/useReducer/useRef/useMemo hooks after their variable
 	// (`const [count] = useState(0)` → "count") in the Hooks panel and in
-	// render reasons. What preset-vite's `devToolsEnabled` does. Default: true
+	// render reasons. What preset-vite's `devToolsEnabled` does. Also labels
+	// useEffect/useLayoutEffect/useMemo/useCallback dependency arrays with
+	// their source text (`[options, user.id]`). Default: true
 	hookNames: true,
+	// Name signals after their variable: `const query = signal("")` gets
+	// `{ name: "query" }`. Covers signal/computed/useSignal/useComputed from
+	// @preact/signals(-core) called without options, in the app's own files.
+	// Shown in the Signals panel and the agent API. Default: true
+	signalNames: true,
 	// Enable the Signals panel via `@preact/signals-debug`.
 	// "auto" (default) enables it when the app depends on `@preact/signals`
 	// or `@preact/signals-core`.

@@ -418,6 +418,23 @@ describe("agent API", () => {
 		await flush();
 	});
 
+	it("hides @preact/signals' signal behind a signal-bound DOM prop", async () => {
+		const { preact, signals, api } = env;
+		const query = signals.signal("a", { name: "propQuery" });
+		const before = (api.getSignals({ limit: 10_000 }) as any[]).length;
+		preact.render(preact.h("input", { value: query }), container);
+		await flush();
+		expect((container.firstChild as HTMLInputElement).value).toBe("a");
+		const rows = api.getSignals({ limit: 10_000 }) as any[];
+		expect(rows.filter(r => r.name === "propQuery")).toHaveLength(1);
+		expect(rows.some(r => r.value?.$signal === "propQuery")).toBe(false);
+		expect(rows.length).toBe(before);
+		// A signal of a signal that the app named is still listed.
+		const named = signals.signal(query, { name: "holder" });
+		expect(api.getSignals({ name: "holder" })).toMatchObject([{ value: { $signal: "propQuery", value: "a" } }]);
+		void named;
+	});
+
 	it("forgets the rendering component when a render throws", () => {
 		const { preact, signals } = env;
 		function Throws(): null {

@@ -98,6 +98,19 @@ Notes
 const MAX_RENDERS_DEFAULT = 50;
 /** @preact/signals' components for `{signal}` text bindings. */
 const TEXT_COMPONENTS = new Set(["_st", "ReactiveTextNode"]);
+/**
+ * @preact/signals' own signal per signal-bound DOM prop
+ * (`<input value={query}>`, its `createPropUpdater`): unnamed, and its value
+ * is the bound signal itself.
+ */
+function isPropBinding(s: any): boolean {
+	if (isComputed(s) || signalName(s)) return false;
+	try {
+		return s.peek()?.brand === Symbol.for("preact-signals");
+	} catch {
+		return false;
+	}
+}
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
 function withoutDevProps(props: Record<string, unknown> | null | undefined) {
@@ -458,8 +471,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 		if (deps.registry?.installed) {
 			for (const { entry, obj } of deps.registry.live()) {
 				if (entry.kind !== "signal") continue;
-				// @preact/signals' own signals behind `{signal}` text bindings.
-				if (entry.owner && TEXT_COMPONENTS.has(entry.owner.name)) {
+				// @preact/signals' own signals behind `{signal}` text bindings and signal props.
+				if ((entry.owner && TEXT_COMPONENTS.has(entry.owner.name)) || isPropBinding(obj)) {
 					const id = debugId(obj);
 					if (id) hidden.add(id);
 					continue;

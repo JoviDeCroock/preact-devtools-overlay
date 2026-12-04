@@ -125,7 +125,7 @@ await page.evaluate(() => __PREACT_DEVTOOLS_OVERLAY__.api.getRemounts({ format: 
 await page.evaluate(() => __PREACT_DEVTOOLS_OVERLAY__.api.getSignals({ format: "text" }));
 // todos = [{"id":1,"text":"Inspect a component","done":true},…] (signal, 1 updates, 4 subscribers, read by App #1938)
 // remaining = 0 (computed, 1 updates, 1 subscribers)
-// (anonymous signal) = 0 (signal, 0 updates, 2 subscribers, created by SignalCounter #1940)
+// count = 0 (signal, 0 updates, 2 subscribers, created by SignalCounter #1940)
 ```
 
 This lists every signal and computed created since page load, including ones
@@ -135,8 +135,10 @@ never makes a computed run.
 
 `getSignalUpdates({ since, format: "text" })` shows what changed and in which
 order. `getSignalGraph()` returns `{ nodes, links }`, including the
-components that read each signal. Give signals a name
-(`signal(value, { name: "todos" })`) so they're easy to find. Signal data
+components that read each signal. The Vite plugin names signals after the
+variable they're assigned to (`signalNames`); signals created without one
+(e.g. `list.push(signal(0))`) show as `(anonymous signal)`, so give those a
+name yourself (`signal(value, { name: "todos" })`). Signal data
 needs `@preact/signals-debug`, which the Vite plugin adds when the project
 uses signals.
 

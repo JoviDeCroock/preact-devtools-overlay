@@ -5,6 +5,7 @@
 //   dist/auto.js    – side-effect import that mounts the overlay
 //   dist/vite.js    – Vite plugin (node)
 //   dist/bridge-client.js – page side of the agent bridge, loaded by the Vite plugin
+//   dist/deps.js    – dependency-array labels, imported by modules the Vite plugin transformed
 //   dist/mcp.js     – MCP server (node), started by dist/mcp-cli.js
 //
 // The browser bundles deliberately include their *own* copy of preact and
@@ -81,6 +82,8 @@ await build(
 );
 // Page side of the agent bridge, imported by the Vite plugin's entry module.
 await build(browserBuild({ "bridge-client": r("src/bridge/page.ts") }, false));
+// `__pdoDeps`, imported by the app's modules (see src/hook-names.ts).
+await build(browserBuild({ deps: r("src/agent/deps.ts") }, false));
 await build({
 	configFile: false,
 	root,
@@ -122,7 +125,7 @@ if (!watch) {
 		["-p", "tsconfig.build.json"],
 		{ stdio: "inherit", cwd: root },
 	);
-	for (const file of ["client.js", "index.js", "auto.js", "bridge-client.js", "vite.js", "mcp.js"]) {
+	for (const file of ["client.js", "index.js", "auto.js", "bridge-client.js", "deps.js", "vite.js", "mcp.js"]) {
 		const size = fs.statSync(r("dist", file)).size;
 		console.log(`dist/${file.padEnd(16)} ${(size / 1024).toFixed(1)} kB`);
 	}
