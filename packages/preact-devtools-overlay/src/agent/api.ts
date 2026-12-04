@@ -930,15 +930,21 @@ export function createAgentApi(deps: AgentApiDeps) {
 		}
 
 		// Problems last seen before the latest edit may be fixed. A render loop
-		// that stopped once the new code was applied is the old code's, even
-		// after a cursor (renders go on until the updated module runs).
+		// (or effect re-running) that stopped once the new code was applied is
+		// the old code's, even after a cursor: the old code keeps rendering
+		// until the updated module runs.
 		const latest = deps.lastUpdate?.() ?? null;
 		const lastUpdate = since === undefined ? latest : null;
 		for (const p of problems) {
 			if (p.seq <= 0) continue;
 			if (lastUpdate && p.seq < lastUpdate.seq) p.stale = true;
 			const applied = latest?.value.appliedSeq;
-			if (p.kind === "render-loop" && applied !== undefined && p.seq <= applied && !ongoingLoops.has(p.seq)) {
+			if (
+				(p.kind === "render-loop" || p.kind === "unstable-deps") &&
+				applied !== undefined &&
+				p.seq <= applied &&
+				!ongoingLoops.has(p.seq)
+			) {
 				p.stale = true;
 			}
 		}
