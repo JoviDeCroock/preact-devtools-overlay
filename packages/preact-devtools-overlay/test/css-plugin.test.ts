@@ -40,9 +40,20 @@ describe("shadowCssPlugin", () => {
 	it("handles Windows-style roots", async () => {
 		const plugin = shadowCssPlugin({ root: "C:\\work\\pkg" });
 		const ctx = { resolve: async () => ({ id: "C:/work/pkg/src/a.css" }) };
-		expect(await plugin.resolveId.call(ctx, "./a.css", "C:/work/pkg/src/a.ts")).toBe(
-			"\0pdo-css:C:/work/pkg/src/a.css.js",
-		);
+		// Root-relative, so the build doesn't depend on (or leak) where it ran.
+		expect(await plugin.resolveId.call(ctx, "./a.css", "C:/work/pkg/src/a.ts")).toBe("\0pdo-css:src/a.css.js");
+	});
+
+	it("compiles the same way wherever the package is", async () => {
+		const files = { "vendor/preact-devtools/src/x.module.css": ".b { color: red } .a { color: blue } .c { margin: 0 }" };
+		const one = await setup(files).compile("vendor/preact-devtools/src/x.module.css");
+		const two = await setup(files).compile("vendor/preact-devtools/src/x.module.css");
+		// The registry import is resolved by the bundler; the rest is emitted as is.
+		const body = (code: string) => code.split("\n").slice(1).join("\n");
+		expect(body(one)).toBe(body(two));
+		expect(body(one)).not.toContain(fs.realpathSync(os.tmpdir()));
+		// Class names in a stable (sorted) order.
+		expect(Object.keys(JSON.parse(one.match(/const classes = (\{.*\});/)![1]))).toEqual(["a", "b", "c"]);
 	});
 
 	it("rewrites document-level selectors to :host", async () => {
