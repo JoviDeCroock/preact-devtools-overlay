@@ -44,16 +44,21 @@ export function shadowCssPlugin({ root: rawRoot }) {
 			if (!resolved) return null;
 			const id = normalizePath(resolved.id);
 			if (!id.startsWith(root + "/")) return null;
-			return PREFIX + id + SUFFIX;
+			// Root-relative: module ids end up in the bundle (as comments), and
+			// the build must not depend on (or leak) where it ran.
+			return PREFIX + path.posix.relative(root, id) + SUFFIX;
 		},
 		async load(id) {
 			if (!id.startsWith(PREFIX)) return null;
-			const file = id.slice(PREFIX.length, -SUFFIX.length);
+			const rel = id.slice(PREFIX.length, -SUFFIX.length);
+			const file = path.join(root, rel);
 			this.addWatchFile(file);
 			const code = await fs.readFile(file);
-			const isModule = file.endsWith(".module.css");
+			const isModule = rel.endsWith(".module.css");
 			const result = transform({
-				filename: file,
+				// CSS module class names hash the file name: keep it relative
+				// so they're the same on every machine.
+				filename: rel,
 				code,
 				// `grid: false` keeps grid-area names global, which upstream
 				// preact-devtools relies on (it post-processes them back).
@@ -97,7 +102,10 @@ export function shadowCssPlugin({ root: rawRoot }) {
 			const css = result.code.toString("utf8");
 
 			const classes = {};
-			for (const [key, value] of Object.entries(result.exports ?? {})) {
+			// Sorted: lightningcss returns them in hash-map order, which varies
+			// between runs.
+			const entries = Object.entries(result.exports ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+			for (const [key, value] of entries) {
 				classes[key] = [value.name, ...value.composes.map(c => c.name)].join(" ");
 			}
 
