@@ -127,7 +127,7 @@ also exposes the devtools as plain data:
 ```js
 const api = window.__PREACT_DEVTOOLS_OVERLAY__.api;
 api.getProblems({ format: "text" });      // what's wrong, most severe first: errors, render loops,
-                                          // unstable effect deps, index keys, remounts, leaks,
+                                          // unstable effect deps, index/duplicate keys, remounts, leaks,
                                           // frequent renders, slow renders
 api.getErrors({ format: "text" });        // render/effect/handler errors, rejections, failed fetches,
                                           // console.error, Vite errors, with component and source line

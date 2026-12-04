@@ -44,8 +44,10 @@ Debugging a bug report? This loop covers most of it:
    `console.error`, failed `fetch`, Vite errors), render loops (an effect
    setting state every render; components that only render often, e.g. an
    animation, are listed as frequent renders at info), effects that re-run because a dependency is a new object or function
-   every render, lists keyed by index, remounts, leaked effects and slow
-   renders. Each problem says where to look and what to call next.
+   every render, lists keyed by index, duplicate keys (with the `interact`
+   step that made them), remounts, leaked effects and slow renders. Each
+   problem says where to look, and what to call next when that adds
+   something.
 
    ```txt
    2 problems, most severe first:
@@ -87,6 +89,11 @@ Debugging a bug report? This loop covers most of it:
    to get what those targets show afterwards (text, value, checked, number
    of matches, list row) in the same answer: that checks the outcome
    without a `getDom` call.
+
+   To test a suspected id collision in a list, delete an item before adding
+   one (delete, add, delete again): adding first only re-renders the list,
+   while an id computed from the length (`items.length + 1`) repeats after a
+   delete. `getProblems` reports duplicate keys on the commit that made them.
 4. **Fix the code, save, then `afterEdit()`.** It reports the errors,
    renders and problems since the HMR update. An update that landed before
    the call counts (every update since the previous `afterEdit()`, within a

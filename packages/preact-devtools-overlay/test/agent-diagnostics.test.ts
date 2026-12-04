@@ -224,6 +224,62 @@ describe("agent diagnostics", () => {
 		).rejects.toThrow(/^Step 2 failed: No element matches "#nope" \(after: Typed "x" into/);
 	});
 
+	it("reports duplicate keys once, on the commit and interact step that made them", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		function Notes() {
+			const [notes, setNotes] = hooks.useState([
+				{ id: 1, text: "a" },
+				{ id: 2, text: "b" },
+				{ id: 3, text: "c" },
+			]);
+			const [draft, setDraft] = hooks.useState("");
+			return h(
+				"div",
+				null,
+				h("input", { "data-testid": "draft", value: draft, onInput: (e: any) => setDraft(e.currentTarget.value) }),
+				// The bug: an id from the length repeats after a delete.
+				h("button", { onClick: () => setNotes([...notes, { id: notes.length + 1, text: draft }]) }, "Add note"),
+				h(
+					"ul",
+					null,
+					notes.map(n =>
+						h(
+							"li",
+							{ key: n.id },
+							n.text,
+							h("button", { "aria-label": `Delete ${n.text}`, onClick: () => setNotes(notes.filter(x => x !== n)) }, "×"),
+						),
+					),
+				),
+			);
+		}
+		const mark = api.mark();
+		preact.render(h(Notes, null), container);
+		// Adding first renders four distinct ids: nothing to report.
+		await api.interact([{ action: "click", target: "text=Add note" }]);
+		expect((api.getProblems({ since: mark }) as any[]).filter(p => p.kind === "duplicate-keys")).toEqual([]);
+		await api.interact([
+			{ action: "click", target: "[aria-label=\"Delete a\"]" },
+			{ action: "click", target: "text=Add note" },
+		]);
+		// Re-renders that keep the duplicates don't report them again.
+		await api.interact([{ action: "type", target: "[data-testid=draft]", text: "xy" }]);
+		const problems = api.getProblems({ since: mark }) as any[];
+		const dup = problems.filter(p => p.kind === "duplicate-keys");
+		expect(dup).toHaveLength(1);
+		expect(dup[0]).toMatchObject({
+			severity: "error",
+			title: expect.stringMatching(/^Duplicate key "4" \(2 children\) among <ul> in Notes #\d+$/),
+			count: 1,
+		});
+		expect(dup[0].detail).toMatch(/^They appeared after step 2 of 2 of interact \(Clicked <button> \("Add note"\)\)\. <li> share it: Preact matches list children by key/);
+		expect(dup[0].detail).toContain("items.length + 1");
+		// preact/debug's console.error for the same thing isn't listed again.
+		expect(problems.filter(p => p.kind === "error" && /same key/.test(p.title))).toEqual([]);
+		expect(dup[0]).not.toHaveProperty("next");
+	});
+
 	it("reads what the page shows afterwards, and says which of several matches it used", async () => {
 		const { preact, hooks, api } = env;
 		const { h } = preact;

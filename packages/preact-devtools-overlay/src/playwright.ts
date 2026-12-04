@@ -28,6 +28,7 @@ export type ProblemKind =
 	| "frequent-renders"
 	| "unstable-deps"
 	| "index-keys"
+	| "duplicate-keys"
 	| "remount"
 	| "leak"
 	| "slow-render";

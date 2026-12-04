@@ -29,7 +29,7 @@ import { describeChange, toAgentValue } from "./agent/values.js";
 import { RingBuffer } from "./agent/ring-buffer.js";
 import { instrumentRenders, type RenderLogEntry } from "./agent/render-log.js";
 import { SignalsStore, watchSignalsDebug, type SignalUpdate } from "./agent/signals.js";
-import { createAgentApi } from "./agent/api.js";
+import { createAgentApi, type DuplicateKeyEntry } from "./agent/api.js";
 import { createRenderSink } from "./agent/render-buffer.js";
 import {
 	createErrorLog,
@@ -189,6 +189,7 @@ function install() {
 		const errors = createErrorLog(errorBuffer, undefined, requests, consoleLog);
 		errors.install(window);
 		const unmounts = new RingBuffer<{ name: string; time: number }>(MAX_RENDER_LOG, nextSeq);
+		const duplicateKeys = new RingBuffer<DuplicateKeyEntry>(MAX_ERRORS, nextSeq);
 		let storage: Storage | null = null;
 		try {
 			storage = window.sessionStorage;
@@ -230,6 +231,15 @@ function install() {
 											component: weak(info.component),
 											...(info.path ? { path: info.path } : {}),
 										}),
+									onDuplicateKeys: info =>
+										duplicateKeys.push({
+											time: performance.now(),
+											parent: info.parent,
+											owner: info.owner
+												? { name: info.owner.name, ref: weak(info.owner.component), path: info.owner.path }
+												: null,
+											keys: info.keys,
+										}),
 									onEvent: e => {
 										domEvents++;
 										errors.eventStarted(e);
@@ -259,6 +269,7 @@ function install() {
 			asyncTree: state.reusedExistingHook,
 			hookNames,
 			errors: errorBuffer,
+			duplicateKeys,
 			hmr,
 			unmounts,
 			requests,

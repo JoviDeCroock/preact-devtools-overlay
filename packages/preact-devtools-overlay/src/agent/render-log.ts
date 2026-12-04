@@ -43,6 +43,16 @@ export interface RenderObserver {
 	): void;
 	/** Preact is about to call an event handler (`options.event`). */
 	onEvent?(event: Event): void;
+	/** Children of one parent started sharing a key (once per new set of duplicates). */
+	onDuplicateKeys?(info: DuplicateKeys): void;
+}
+
+export interface DuplicateKeys {
+	/** `<ul>` or a component name. */
+	parent: string;
+	/** The component that rendered the parent, and its owner path. */
+	owner: { name: string; component: object | null; path: string } | null;
+	keys: Array<{ key: string; count: number; children: string[] }>;
 }
 
 const CHANGE_LIMITS: ValueLimits = { depth: 2, breadth: 10, string: 120 };
@@ -333,11 +343,79 @@ export function instrumentRenders(
 		if (prevRender) prevRender(vnode, parent);
 	};
 
+	// Per parent (DOM node or component): the duplicate keys last reported,
+	// so a list that keeps them is reported once, on the commit that made them.
+	const reportedKeys = new WeakMap<object, string>();
+	const checkKeys = (vnode: any) => {
+		const children = bindings.getActualChildren(vnode);
+		if (!children || children.length < 2) return;
+		let counts: Map<string, { count: number; children: Set<string> }> | null = null;
+		// Runs for every element: allocate only for keyed children.
+		let seen: Set<unknown> | null = null;
+		for (const child of children) {
+			if (child == null || child.key == null) continue;
+			seen ??= new Set();
+			if (!seen.has(child.key)) {
+				seen.add(child.key);
+				continue;
+			}
+			counts ??= new Map();
+			const key = String(child.key);
+			const g = counts.get(key) ?? { count: 1, children: new Set<string>() };
+			g.count++;
+			counts.set(key, g);
+		}
+		const isComponent = typeof vnode.type === "function" && vnode.type !== config.Fragment;
+		let ownerVNode: any = null;
+		for (let v = isComponent ? vnode : bindings.getVNodeParent(vnode); v != null; v = bindings.getVNodeParent(v)) {
+			if (typeof v.type === "function" && v.type !== config.Fragment) {
+				ownerVNode = v;
+				break;
+			}
+		}
+		// A fragment's first DOM node changes with its children: use its component.
+		const id = (
+			isComponent
+				? bindings.getComponent(vnode)
+				: vnode.type === config.Fragment
+					? ownerVNode && bindings.getComponent(ownerVNode)
+					: bindings.getDom(vnode)
+		) as object | null;
+		if (!id) return;
+		if (!counts) {
+			reportedKeys.delete(id);
+			return;
+		}
+		const signature = [...counts].map(([k, g]) => `${k}×${g.count}`).join("|");
+		if (reportedKeys.get(id) === signature) return;
+		reportedKeys.set(id, signature);
+		for (const child of children) {
+			if (child == null || child.key == null) continue;
+			const g = counts.get(String(child.key));
+			if (g) g.children.add(typeof child.type === "function" ? bindings.getDisplayName(child, config) : `<${child.type}>`);
+		}
+		const owner: DuplicateKeys["owner"] = ownerVNode
+			? { name: bindings.getDisplayName(ownerVNode, config), component: bindings.getComponent(ownerVNode), path: ownerPath(ownerVNode) }
+			: null;
+		observer.onDuplicateKeys!({
+			parent: isComponent ? bindings.getDisplayName(vnode, config) : vnode.type === config.Fragment ? "a fragment" : `<${vnode.type}>`,
+			owner,
+			keys: [...counts].map(([key, g]) => ({ key, count: g.count, children: [...g.children] })),
+		});
+	};
+
 	const diffed = (vnode: any) => {
 		// The component's own render function has returned long ago (its
 		// children render in between); nothing is rendering now.
 		notRendering();
 		if (prevDiffed) prevDiffed(vnode);
+		if (active && observer.onDuplicateKeys) {
+			try {
+				checkKeys(vnode);
+			} catch {
+				// Never break the app because of the agent API.
+			}
+		}
 
 		const type = vnode.type;
 		if (typeof type !== "function" || type === config.Fragment) return;

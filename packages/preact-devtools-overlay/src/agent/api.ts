@@ -51,9 +51,20 @@ export type ProblemKind =
 	| "frequent-renders"
 	| "unstable-deps"
 	| "index-keys"
+	| "duplicate-keys"
 	| "remount"
 	| "leak"
 	| "slow-render";
+
+/** preact/debug's console.error for duplicate keys. */
+const DUPLICATE_KEY_WARNING = /has two or more children with the same key attribute/;
+
+export interface DuplicateKeyEntry {
+	time: number;
+	parent: string;
+	owner: { name: string; ref: WeakRef<object> | null; path: string } | null;
+	keys: Array<{ key: string; count: number; children: string[] }>;
+}
 
 export interface Problem {
 	kind: ProblemKind;
@@ -92,6 +103,8 @@ export interface AgentApiDeps {
 	/** Hook names by component and hook index, recorded by the render log. */
 	hookNames?: WeakMap<object, Map<number, string>>;
 	errors?: RingBuffer<ErrorEntry>;
+	/** Children of one parent that started sharing a key, per commit. */
+	duplicateKeys?: RingBuffer<DuplicateKeyEntry>;
 	hmr?: RingBuffer<HmrEvent>;
 	/** Resolves after the next HMR update or Vite error, `null` on timeout. */
 	waitForUpdate?(timeout: number, after?: number): Promise<HmrResult | null>;
@@ -103,7 +116,7 @@ const HELP = `preact-devtools-overlay agent API (window.__PREACT_DEVTOOLS_OVERLA
 
 Start here
   getProblems({ since?, format? })        ranked problems: errors, render loops, effects re-running
-                                          on unstable dependencies, index keys, remounts, leaks,
+                                          on unstable dependencies, index/duplicate keys, remounts, leaks,
                                           slow renders. Each says what to look at next.
   getErrors({ since?, last?, format? })   render/effect/event handler errors, uncaught errors and
                                           rejections, console.error/warn, Vite errors, with the
@@ -678,6 +691,9 @@ export function createAgentApi(deps: AgentApiDeps) {
 		// Errors, grouped by kind and message.
 		const errorGroups = new Map<string, { row: ReturnType<typeof errorToJson>; count: number }>();
 		for (const row of getErrors({ since, last: 1000 }) as Array<ReturnType<typeof errorToJson>>) {
+			// preact/debug warns about duplicate keys on every render that has
+			// them: reported once below, with the step that made them.
+			if (deps.duplicateKeys && row.kind === "console.error" && DUPLICATE_KEY_WARNING.test(row.message)) continue;
 			const key = `${row.kind}|${row.message}|${row.component?.name ?? ""}`;
 			const g = errorGroups.get(key);
 			if (g) {
@@ -827,6 +843,40 @@ export function createAgentApi(deps: AgentApiDeps) {
 				count,
 				seq: r.seq,
 				next: `inspect ${r.id !== null ? `#${r.id}` : r.name}`,
+			});
+		}
+
+		// Children that started sharing a key, grouped by parent and keys.
+		const dupGroups = new Map<string, { seq: number; value: DuplicateKeyEntry; count: number }>();
+		for (const { seq, value } of deps.duplicateKeys?.read({ since }) ?? []) {
+			const group = `${value.owner?.name ?? ""}|${value.parent}|${value.keys.map(k => `${k.key}×${k.count}`).join("|")}`;
+			const g = dupGroups.get(group);
+			if (g) (g.count++, (g.seq = seq), (g.value = value));
+			else dupGroups.set(group, { seq, value, count: 1 });
+		}
+		for (const { seq, value, count } of dupGroups.values()) {
+			const ownerId = value.owner ? idForInstance(value.owner.ref?.deref()) : null;
+			const owner = value.owner ? `${value.owner.name}${ownerId !== null ? ` #${ownerId}` : ""}` : null;
+			const where =
+				owner && value.parent === value.owner!.name ? `the children of ${owner}` : `${value.parent}${owner ? ` in ${owner}` : ""}`;
+			const keys = value.keys.map(k => `${JSON.stringify(k.key)} (${k.count} children)`).join(", ");
+			const children = [...new Set(value.keys.flatMap(k => k.children))].join(", ");
+			const step = stepFor(seq);
+			problems.push({
+				kind: "duplicate-keys",
+				severity: "error",
+				title: `Duplicate key${value.keys.length > 1 ? "s" : ""} ${keys} among ${where}`,
+				detail: [
+					step ? `They appeared after ${step}.` : "",
+					`${children || "The children"} share ${value.keys.length > 1 ? "these keys" : "it"}: Preact matches list children by key, so it can update, move or remove the wrong one.`,
+					"Key by a stable unique id: one computed from the list length (items.length + 1) repeats after a delete.",
+					value.owner?.path && value.owner.path !== value.owner.name ? `(${value.owner.path})` : "",
+				]
+					.filter(Boolean)
+					.join(" "),
+				...(value.owner ? { target: target(ownerId, value.owner.name) } : {}),
+				count,
+				seq,
 			});
 		}
 
@@ -1145,6 +1195,20 @@ export function createAgentApi(deps: AgentApiDeps) {
 	 * Clicks, types, presses a key, selects or checks, like a user would,
 	 * then reports what that caused. Accepts one interaction or a list.
 	 */
+	/** Recent interact() calls: the cursor each step started at, to tell which step caused something. */
+	const calls: Array<{ steps: Array<{ from: number; text: string }>; end: number }> = [];
+
+	/** "step 2 of 3 of interact (Clicked …)" for something recorded at `seq` during an interact() call. */
+	function stepFor(seq: number): string | null {
+		let call: (typeof calls)[number] | undefined;
+		for (const c of calls) if (c.steps.length && c.steps[0]!.from <= seq && seq <= c.end) call = c;
+		if (!call) return null;
+		let i = 0;
+		while (i + 1 < call.steps.length && call.steps[i + 1]!.from <= seq) i++;
+		const text = call.steps[i]!.text;
+		return `${call.steps.length > 1 ? `step ${i + 1} of ${call.steps.length} of ` : ""}interact (${text.length > 80 ? `${text.slice(0, 80)}…` : text})`;
+	}
+
 	async function interact(
 		interactions: Interaction | Interaction[],
 		opts: { settle?: number; format?: Format; read?: string[] } = {},
@@ -1155,9 +1219,14 @@ export function createAgentApi(deps: AgentApiDeps) {
 		}
 		const since = deps.currentSeq() + 1;
 		const done: string[] = [];
+		const call = { steps: [] as Array<{ from: number; text: string }>, end: Infinity };
+		calls.push(call);
+		if (calls.length > 20) calls.shift();
 		for (const [n, i] of list.entries()) {
+			const from = deps.currentSeq() + 1;
 			try {
 				done.push(await performInteraction(i));
+				call.steps.push({ from, text: done.at(-1)! });
 			} catch (err) {
 				// Say how far it got: the earlier steps did run.
 				if (n === 0 || !(err instanceof Error)) throw err;
@@ -1167,6 +1236,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 			await new Promise(r => setTimeout(r, 30));
 		}
 		await settle(opts.settle ?? 200);
+		call.end = deps.currentSeq();
 		const read = opts.read?.length ? readTargets(opts.read) : null;
 		const head = `${done.join(". ")}.${read ? `\n\nAfterwards:\n${read.map(l => `- ${l}`).join("\n")}` : ""}`;
 		return report(since, head, opts.format, { done, ...(read ? { read } : {}) });
