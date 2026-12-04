@@ -153,7 +153,9 @@ server relays the call to the tab over its HMR websocket:
 agent ─MCP─► preact-devtools-overlay-mcp ─HTTP─► vite dev server ─HMR websocket─► tab: api.getTree()
 ```
 
-Claude Code, from the project directory:
+`npx preact-devtools-overlay init` registers it for you (see
+[`init`](#setting-a-project-up-for-agents-init)). By hand, for Claude Code,
+from the project directory:
 
 ```sh
 claude mcp add preact-devtools -- npx preact-devtools-overlay-mcp
@@ -219,6 +221,84 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:5173/__preact-devtool
 	-d '{ "method": "getTree", "args": [{ "format": "text" }] }'
 # { "ok": true, "result": "App #1938\n  Counter #1939\n…", "tab": { "id": "1", "url": "http://localhost:5173/", … } }
 ```
+
+### Setting a project up for agents: `init`
+
+```sh
+npx preact-devtools-overlay init            # shows the changes, asks, writes
+npx preact-devtools-overlay init --dry-run  # only shows them
+npx preact-devtools-overlay init --yes      # no question (needed without a terminal)
+```
+
+Run it in the package that runs Vite (its `package.json` must depend on
+`vite` and `preact`). It:
+
+- adds the `preact-devtools` MCP server to `.mcp.json` (Claude Code), and to
+  `.cursor/mcp.json` (Cursor) and `.vscode/mcp.json` (VS Code, which uses
+  `servers` and `"type": "stdio"`) when `.cursor/` or `.vscode/` exist, or
+  when you pass `--cursor` / `--vscode`. Other servers stay as they are, an
+  existing `preact-devtools` entry is never replaced, and a file that isn't
+  plain JSON (e.g. with comments) is left alone, with the snippet to add
+  printed instead;
+- appends a short section to `AGENTS.md` and/or `CLAUDE.md` (creating
+  `AGENTS.md` if there's neither; `CLAUDE.md` is skipped when it imports
+  `@AGENTS.md`) that tells agents to use the MCP tools, starting with
+  `get_problems`, and points them to
+  `node_modules/preact-devtools-overlay/AGENTS.md`. A
+  `<!-- preact-devtools-overlay -->` marker keeps it from being added twice;
+- checks that `vite.config.*` uses `preactDevtoolsOverlay()`, and if not,
+  prints what to add. It never edits your Vite config.
+
+Running it again changes nothing. Pass `--cwd <dir>` to run it on another
+directory.
+
+### Playwright fixture
+
+`preact-devtools-overlay/playwright` extends Playwright's `test` with a
+`preact` fixture for the page under test (`@playwright/test` is an optional
+peer dependency):
+
+```ts
+import { test, expect } from "preact-devtools-overlay/playwright";
+
+test("toggling a todo re-renders one item", async ({ page, preact }) => {
+	await page.goto("/");
+	await preact.waitForApi();
+	const since = await preact.mark();
+	await page.getByRole("checkbox").first().click();
+	// A render budget: identical renders the API collapses still count.
+	await preact.expectRenderCount("TodoItem", { since, max: 1 });
+	// Errors, render loops, unstable keys, remounts, leaks, …
+	await preact.expectNoProblems({ since, ignore: ["slow-render"] });
+});
+```
+
+| Method | |
+| --- | --- |
+| `waitForApi({ timeout? })` | Waits for `window.__PREACT_DEVTOOLS_OVERLAY__.api` (5s by default). |
+| `mark()` | A cursor for `since`. |
+| `renders({ since?, target? })` | `api.getRenders()` rows. |
+| `problems({ since? })` / `errors({ since?, last? })` | `api.getProblems()` / `api.getErrors()` rows. |
+| `expectNoProblems({ since?, ignore?, severity? })` | Fails on problems at `severity` (`"warning"` by default) or above, except the `ignore`d kinds. |
+| `expectRenderCount(target, { since?, max })` | Fails when `target` rendered more than `max` times. Returns the count. |
+
+Targets are a component name, a CSS selector or a devtools id. Failures
+carry the API's text output (the problems, or each render of the component
+and why it happened), so the test report tells you, or your agent, what went
+wrong. If the page's agent API is missing, or older than a method, the error
+says so.
+
+To check every test, opt in to the problems check:
+
+```ts
+test.use({ preactProblems: "error" }); // or "warn", default "off"
+```
+
+After each passing test, `"error"` fails it when the page reports problems
+of severity `error`; `"warn"` only prints them. Either way they're attached
+to the test as `preact-problems`. It checks the page as it is at the end of
+the test. With your own fixtures, combine them with `mergeTests()`, or build
+the fixture yourself with `createPreactFixture(page)`.
 
 ## Usage without Vite
 
