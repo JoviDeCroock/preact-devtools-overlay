@@ -25,6 +25,7 @@ export { expect };
 export type ProblemKind =
 	| "error"
 	| "render-loop"
+	| "frequent-renders"
 	| "unstable-deps"
 	| "index-keys"
 	| "remount"

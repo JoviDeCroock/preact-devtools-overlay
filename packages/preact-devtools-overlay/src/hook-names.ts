@@ -165,19 +165,116 @@ function imports(program: any) {
 	return { hooks, depHooks, factories, namers };
 }
 
-function walk(node: any, parent: any, visit: (node: Node, parent: any) => void): void {
-	visit(node, parent);
+/** Every name a binding pattern declares: `{ a, b: [c] = [], ...d }` → a, c, d. */
+function patternNames(node: any, out: Set<string>): void {
+	if (!node) return;
+	switch (node.type) {
+		case "Identifier":
+			out.add(node.name);
+			break;
+		case "ArrayPattern":
+			for (const el of node.elements) patternNames(el, out);
+			break;
+		case "ObjectPattern":
+			for (const prop of node.properties) patternNames(prop.type === "RestElement" ? prop.argument : prop.value, out);
+			break;
+		case "AssignmentPattern":
+			patternNames(node.left, out);
+			break;
+		case "RestElement":
+			patternNames(node.argument, out);
+			break;
+	}
+}
+
+const isFunction = (node: any) =>
+	node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
+
+/** `var` declarations in a function body, which belong to the function: not inside nested functions. */
+function varNames(node: any, out: Set<string>): void {
+	if (!node || typeof node.type !== "string" || isFunction(node)) return;
+	if (node.type === "VariableDeclaration" && node.kind === "var") {
+		for (const d of node.declarations) patternNames(d.id, out);
+	}
 	for (const key in node) {
 		if (key === "type" || key === "start" || key === "end" || key === "loc" || key === "range") continue;
 		const value = node[key];
-		if (Array.isArray(value)) {
-			for (const child of value) {
-				if (child && typeof child.type === "string") walk(child, node, visit);
-			}
-		} else if (value && typeof value.type === "string") {
-			walk(value, node, visit);
-		}
+		if (Array.isArray(value)) for (const child of value) varNames(child, out);
+		else if (value && typeof value.type === "string") varNames(value, out);
 	}
+}
+
+/** let, const, class and (in module code, block-scoped) function declarations in a statement list. */
+function lexicalNames(statements: any[], out: Set<string>): void {
+	for (const s of statements) {
+		if (s.type === "VariableDeclaration" && s.kind !== "var") for (const d of s.declarations) patternNames(d.id, out);
+		else if ((s.type === "FunctionDeclaration" || s.type === "ClassDeclaration") && s.id) out.add(s.id.name);
+	}
+}
+
+/**
+ * The names a scope-creating node declares for its own scope, or null when
+ * it creates none. The module scope isn't one: a top-level declaration
+ * can't share a name with an import.
+ */
+function scopeNames(node: any): Set<string> | null {
+	const names = new Set<string>();
+	switch (node.type) {
+		case "FunctionDeclaration":
+		case "FunctionExpression":
+		case "ArrowFunctionExpression":
+			for (const param of node.params) patternNames(param.type === "TSParameterProperty" ? param.parameter : param, names);
+			// A function declaration's name belongs to the enclosing scope.
+			if (node.type === "FunctionExpression" && node.id) names.add(node.id.name);
+			varNames(node.body, names);
+			return names;
+		case "ClassExpression":
+			if (node.id) names.add(node.id.name);
+			return names;
+		case "BlockStatement":
+		case "StaticBlock":
+			lexicalNames(node.body, names);
+			return names;
+		case "SwitchStatement":
+			for (const c of node.cases) lexicalNames(c.consequent, names);
+			return names;
+		case "ForStatement":
+		case "ForInStatement":
+		case "ForOfStatement": {
+			const head = node.type === "ForStatement" ? node.init : node.left;
+			if (head?.type === "VariableDeclaration" && head.kind !== "var") lexicalNames([head], names);
+			return names;
+		}
+		case "CatchClause":
+			patternNames(node.param, names);
+			return names;
+		default:
+			return null;
+	}
+}
+
+/** Walks the tree; `shadowed(name)` says whether an enclosing scope redeclares a module-level name. */
+function walk(program: any, visit: (node: Node, parent: any, shadowed: (name: string) => boolean) => void): void {
+	const scopes: Set<string>[] = [];
+	const shadowed = (name: string) => scopes.some(s => s.has(name));
+	const go = (node: any, parent: any) => {
+		visit(node, parent, shadowed);
+		const own = scopeNames(node);
+		if (own) scopes.push(own);
+		for (const key in node) {
+			if (key === "type" || key === "start" || key === "end" || key === "loc" || key === "range") continue;
+			const value = node[key];
+			if (Array.isArray(value)) {
+				for (const child of value) {
+					if (child && typeof child.type === "string") go(child, node);
+				}
+			} else if (value && typeof value.type === "string") {
+				go(value, node);
+			}
+		}
+		if (own) scopes.pop();
+	};
+	go(program, null);
 }
 
 /**
@@ -211,11 +308,13 @@ export function transformHookNames(
 	const calls: Array<{ start: number; end: number; name: string }> = [];
 	const deps: Array<{ start: number; end: number; names: string[] }> = [];
 	const signals: Array<{ at: number; text: string }> = [];
-	walk(program, null, (node, parent) => {
+	walk(program, (node, parent, shadowed) => {
 		if (node.type === "Identifier" || node.type === "JSXIdentifier") identifiers.add(node.name as string);
 		if (node.type !== "CallExpression") return;
 		const callee = node.callee as any;
-		if (callee?.type !== "Identifier") return;
+		// Only calls to the imported binding: a parameter or local of the same
+		// name is something else, and an extra argument would reach it.
+		if (callee?.type !== "Identifier" || shadowed(callee.name)) return;
 		const args = node.arguments as any[];
 
 		if (hooks.has(callee.name)) {

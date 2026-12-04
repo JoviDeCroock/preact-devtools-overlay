@@ -231,6 +231,63 @@ describe("transformHookNames() signals", () => {
 	});
 });
 
+describe("transformHookNames() scopes", () => {
+	const all = { hooks: true, deps: true, signals: true };
+	const run = (code: string) => transformHookNames(code, parseAst, all)?.code ?? null;
+	const SIGNALS = `import { signal } from "@preact/signals";\n`;
+	const HOOKS = `import { useState, useEffect } from "preact/hooks";\n`;
+
+	it("leaves calls to a parameter that shadows the import alone", () => {
+		// The second argument would reach the caller's callback.
+		const code = `${SIGNALS}export function run(signal) {\n  const result = signal(42);\n  return result;\n}`;
+		expect(run(code)).toBeNull();
+	});
+
+	it("leaves calls to every kind of shadowing binding alone", () => {
+		const shadowed = [
+			// Destructured and defaulted parameters, arrow functions.
+			`const f = ({ signal }) => { const a = signal(1); };`,
+			`const f = ([signal] = []) => { const a = signal(1); };`,
+			`const f = (...signal) => { const a = signal(1); };`,
+			// Block-scoped declarations.
+			`{ const signal = make; const a = signal(1); }`,
+			`if (x) { let signal = make; const a = signal(1); }`,
+			`{ function signal() {} const a = signal(1); }`,
+			`{ class signal {} const a = signal(1); }`,
+			// var, hoisted to the function, declared after the call.
+			`function f() { const a = signal(1); if (x) { var signal = make; } }`,
+			// A named function expression's own name, and a class expression's.
+			`const f = function signal() { const a = signal(1); };`,
+			`const C = class signal { m() { const a = signal(1); } };`,
+			// catch, for, for-of and switch bindings.
+			`try {} catch (signal) { const a = signal(1); }`,
+			`for (let signal = make; ; ) { const a = signal(1); }`,
+			`for (const signal of list) { const a = signal(1); }`,
+			`switch (x) { case 1: const signal = make; const a = signal(1); }`,
+			// Shadowed in an enclosing scope, called from a closure.
+			`function f(signal) { return () => { const a = signal(1); }; }`,
+		];
+		for (const body of shadowed) expect(run(SIGNALS + body), body).toBeNull();
+	});
+
+	it("still names calls outside the shadowing scope", () => {
+		const out = run(`${SIGNALS}function f(signal) { const a = signal(1); }\nconst b = signal(2);\n{ const signal = make; }\nconst c = signal(3);`)!;
+		expect(out).toContain(`const a = signal(1);`);
+		expect(out).toContain(`const b = signal(2, { name: "b" });`);
+		expect(out).toContain(`const c = signal(3, { name: "c" });`);
+	});
+
+	it("doesn't count a parameter's default value as shadowing", () => {
+		const out = run(`${SIGNALS}function f(make = () => signal(0)) { const a = signal(1); }`)!;
+		expect(out).toContain(`const a = signal(1, { name: "a" });`);
+	});
+
+	it("leaves shadowed hooks and dependency arrays alone too", () => {
+		const code = `${HOOKS}function f(useState, useEffect) {\n  const [a] = useState(0);\n  useEffect(() => {}, [a]);\n}`;
+		expect(run(code)).toBeNull();
+	});
+});
+
 describe("transformHookNames() deps", () => {
 	const DEPS_IMPORT = `import { nameDeps as __pdoDeps } from "/@preact-devtools-overlay/deps.js";\n`;
 	const run = (code: string) => transformHookNames(code, parseAst, { deps: true })?.code ?? null;
