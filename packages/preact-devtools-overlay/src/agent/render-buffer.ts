@@ -44,13 +44,24 @@ function signature(e: RenderLogEntry, withValues: boolean): string {
 
 interface Last {
 	seq: number;
+	events: number;
 	exact: string;
 	shape: string;
 	commit: number;
 	time: number;
 }
 
-export function createRenderSink(buffer: RingBuffer<RenderLogEntry>) {
+/**
+ * `boundary` returns the cursor of the latest code change (HMR update):
+ * renders before it don't absorb renders after it. `events` counts the DOM
+ * events Preact dispatched: renders caused by separate user events (fast
+ * clicks) aren't a loop, so they don't merge unless they're identical.
+ */
+export function createRenderSink(
+	buffer: RingBuffer<RenderLogEntry>,
+	boundary: () => number = () => 0,
+	events: () => number = () => 0,
+) {
 	const last = new WeakMap<object, Last>();
 	return (entry: RenderLogEntry) => {
 		const component = entry.component?.deref();
@@ -59,6 +70,7 @@ export function createRenderSink(buffer: RingBuffer<RenderLogEntry>) {
 			if (component) {
 				last.set(component, {
 					seq,
+					events: events(),
 					exact: signature(entry, true),
 					shape: signature(entry, false),
 					commit: entry.commit,
@@ -71,11 +83,11 @@ export function createRenderSink(buffer: RingBuffer<RenderLogEntry>) {
 		const shape = signature(entry, false);
 		const prev = last.get(component);
 		let seq: number | null = null;
-		if (prev && prev.shape === shape) {
+		if (prev && prev.shape === shape && prev.seq > boundary()) {
 			const same = prev.exact === exact;
 			// Same changes with different values: merge only in quick
 			// succession (a loop), so typing "a", "ab", "abc" stays readable.
-			const quick = entry.commit - prev.commit <= 2 && entry.time - prev.time < FAST_MS;
+			const quick = entry.commit - prev.commit <= 2 && entry.time - prev.time < FAST_MS && prev.events === events();
 			if (same || quick) {
 				const next = prev.seq;
 				let merged: RenderLogEntry | null = null;
@@ -104,6 +116,6 @@ export function createRenderSink(buffer: RingBuffer<RenderLogEntry>) {
 			}
 		}
 		if (seq === null) seq = buffer.push(entry);
-		last.set(component, { seq, exact, shape, commit: entry.commit, time: entry.time });
+		last.set(component, { seq, events: events(), exact, shape, commit: entry.commit, time: entry.time });
 	};
 }

@@ -50,6 +50,8 @@ export interface RegistryEntry {
 	owner: OwnerRecord | null;
 	/** Created during a render that wasn't the owner's first one. */
 	createdOnRerender: boolean;
+	/** Created by one of the owner's effects (`useEffect` & co), not while it rendered. */
+	inEffect?: boolean;
 	created: number;
 }
 
@@ -62,10 +64,12 @@ export interface RenderContext {
 	render: number;
 	/** > 0 while a `useEffect` callback runs inside a render. */
 	suspended: number;
+	/** The component whose effect callback is running, if any. */
+	effectOwner?: { component: object; name: string } | null;
 }
 
 export function createRenderContext(): RenderContext {
-	return { component: null, name: null, firstRender: false, render: 0, suspended: 0 };
+	return { component: null, name: null, firstRender: false, render: 0, suspended: 0, effectOwner: null };
 }
 
 /**
@@ -222,9 +226,27 @@ export class SignalRegistry {
 	#add(obj: object, kind: RegistryEntry["kind"]) {
 		if (this.entries.length >= MAX_TRACKED) this.#evict();
 		const { firstRender, render } = this.rendering;
-		const component = this.#subscribing > 0 || this.rendering.suspended > 0 ? null : this.rendering.component;
+		const rendering = this.#subscribing > 0 || this.rendering.suspended > 0 ? null : this.rendering.component;
+		// Not rendering, but in a component's effect: owned by it, so an
+		// effect() it never disposes shows up once the component unmounts.
+		const fromEffect = !rendering && this.#subscribing === 0 ? (this.rendering.effectOwner ?? null) : null;
+		const component = rendering ?? fromEffect?.component ?? null;
 		let owner: OwnerRecord | null = null;
-		if (component) {
+		if (component && fromEffect) {
+			owner = this.#owners.get(component) ?? null;
+			if (!owner) {
+				owner = {
+					seq: ++this.#ownerSeq,
+					ref: new WeakRef(component),
+					name: fromEffect.name,
+					unmounted: false,
+					rerenders: 0,
+					rerendersWithCreation: 0,
+					lastCreationRender: -1,
+				};
+				this.#owners.set(component, owner);
+			}
+		} else if (component) {
 			owner = this.#owners.get(component) ?? null;
 			if (!owner) {
 				owner = {
@@ -245,7 +267,8 @@ export class SignalRegistry {
 			ref: new WeakRef(obj),
 			kind,
 			owner,
-			createdOnRerender: !!component && !firstRender,
+			createdOnRerender: !!rendering && !firstRender,
+			...(fromEffect ? { inEffect: true } : {}),
 			created: performance.now(),
 		});
 	}

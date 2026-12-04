@@ -92,7 +92,7 @@ const INTERACTION = {
 		action: { type: "string", enum: ["click", "type", "press", "select", "check"] },
 		target: {
 			type: "string",
-			description: 'CSS selector ("[data-testid=save]", "#email") or text=… to match visible text ("text=Save"). Optional for press (defaults to the focused element).',
+			description: 'CSS selector ("[data-testid=save]", "#email"), text=… to match visible text ("text=Save") or label=… for a form field by its label ("label=Show stats"). get_dom lists elements with a selector for each. Optional for press (defaults to the focused element).',
 		},
 		text: { type: "string", description: "type: the text, typed one character at a time (replaces the current value unless replace is false)." },
 		replace: { type: "boolean" },
@@ -207,7 +207,7 @@ export const TOOLS: ToolDef[] = [
 		name: "get_errors",
 		title: "Errors and warnings",
 		description:
-			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code. Identical repeats are collapsed (×N).",
+			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, failed fetch() requests and unparsable JSON responses, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code (source-mapped). Identical repeats are collapsed (×N).",
 		inputSchema: schema({
 			since: SINCE,
 			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
@@ -221,30 +221,31 @@ export const TOOLS: ToolDef[] = [
 		name: "after_edit",
 		title: "Check an edit",
 		description:
-			"Call right after saving a source file: waits for Vite's HMR update to reach the page (or a Vite error), lets the app settle, then reports the errors, renders (one line per component) and problems since the edit. Use it to verify a fix. Call it before or right after saving; it waits up to `timeout` ms for the update. If the edit triggers a full page reload, it waits for the page to come back and reports its problems.",
+			"Call after saving a source file to verify the edit: reports the errors, renders (one line per component) and problems from the HMR update on. Updates that already landed since the last after_edit count (so saving first, then calling, is fine; several saves are reported together); otherwise it waits up to `timeout` ms for one. Also reports a Vite compile error, and a full page reload (state was reset).",
 		inputSchema: schema({
-			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for the HMR update, in ms. Default 30000." },
+			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for an HMR update when none landed yet, in ms. Default 30000." },
+			since: { type: "integer", description: "Report the updates after this cursor (from mark) instead of those since the last after_edit." },
 			format: FORMAT,
 		}),
 		readOnly: true,
 		async run(a, b) {
 			const timeout = int(a.timeout, "timeout") ?? 30_000;
+			const since = int(a.since, "since");
 			const tab = str(a.tab, "tab");
+			const args = opts({ timeout, since, format: format(a) });
 			try {
-				const { result } = await b.call("afterEdit", [opts({ timeout, format: format(a) })], tab, {
-					timeout: timeout + 10_000,
-				});
+				const { result } = await b.call("afterEdit", [args], tab, { timeout: timeout + 15_000 });
 				return render(result);
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
 				if (!/closed before it answered/.test(message)) throw err;
-				// The page reloaded (an edit HMR couldn't apply).
+				// The page reloaded (an edit HMR couldn't apply). The new page
+				// knows it reloaded, so afterEdit there reports it right away.
 				if (!(await waitForTab(b, 15_000))) {
 					return "The page reloaded after the edit and hasn't come back within 15s. Check the dev server output, then call status.";
 				}
-				await sleep(1500);
-				const { result } = await b.call("getProblems", [opts({ format: format(a) })], tab);
-				return `The page did a full reload after the edit (state was reset).\n\n${render(result)}`;
+				const { result } = await b.call("afterEdit", [opts({ timeout: 5000, format: format(a) })], tab, { timeout: 20_000 });
+				return render(result);
 			}
 		},
 	},
@@ -267,6 +268,77 @@ export const TOOLS: ToolDef[] = [
 				timeout: 30_000,
 			});
 			return render(result);
+		},
+	},
+	{
+		name: "get_dom",
+		title: "Page elements",
+		description:
+			"What's on the page, for interact: headings and interactive elements (buttons, links, inputs, selects), one line each with their text, value/state, a selector to use with interact, and the component that rendered them. Repeated list rows are collapsed. Pass `selector` to look inside one part of the page.",
+		inputSchema: schema({
+			selector: { type: "string", description: 'Only inside this element (CSS selector or text=…).' },
+			limit: { type: "integer", minimum: 1, description: "Max lines. Default 60." },
+		}),
+		readOnly: true,
+		run: (a, b) => callApi(b, "getDom", [opts({ selector: str(a.selector, "selector"), limit: int(a.limit, "limit") })], a.tab),
+	},
+	{
+		name: "get_network",
+		title: "Network requests",
+		description:
+			"fetch() requests since page load (last 200): method, URL, status, content type, duration and the line in the app that made the request. Failed requests and unparsable responses also show up in get_errors.",
+		inputSchema: schema({
+			since: SINCE,
+			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		run: (a, b) =>
+			callApi(b, "getNetwork", [opts({ since: int(a.since, "since"), last: int(a.last, "last"), format: format(a) })], a.tab),
+	},
+	{
+		name: "get_console",
+		title: "Console output",
+		description:
+			"Console output since page load (last 500): console.log/info/debug/warn/error, one line each, consecutive repeats collapsed (×N). Errors and warnings are also in get_errors, with stacks.",
+		inputSchema: schema({
+			since: SINCE,
+			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 100." },
+			level: { type: "string", enum: ["log", "info", "debug", "warn", "error"] },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		run: (a, b) =>
+			callApi(
+				b,
+				"getConsole",
+				[opts({ since: int(a.since, "since"), last: int(a.last, "last"), level: str(a.level, "level"), format: format(a) })],
+				a.tab,
+			),
+	},
+	{
+		name: "reload",
+		title: "Reload the page",
+		description:
+			"Reloads the tab (fresh state, e.g. after an edit HMR couldn't apply cleanly) and waits for it to come back, then returns its problems. Needs agentBridge: { allowUpdate: true }.",
+		inputSchema: schema({}),
+		readOnly: false,
+		async run(a, b) {
+			const tabArg = str(a.tab, "tab");
+			const { tab } = await b.call("reload", [], tabArg);
+			const end = Date.now() + 15_000;
+			await sleep(300);
+			while (Date.now() < end) {
+				const tabs = await b.tabs().catch(() => [] as TabInfo[]);
+				const back = tabs.find(t => t.id !== tab.id && t.url === tab.url) ?? tabs.find(t => t.id !== tab.id);
+				if (back) {
+					await sleep(1000);
+					const { result } = await b.call("getProblems", [{ format: "text" }], back.id);
+					return `Reloaded (now tab ${back.id}).\n\n${render(result)}`;
+				}
+				await sleep(250);
+			}
+			return "The page didn't come back within 15s after the reload. Check the dev server output, then call status.";
 		},
 	},
 	{
@@ -515,7 +587,7 @@ export const TOOLS: ToolDef[] = [
 	},
 ];
 
-const INSTRUCTIONS = `Reads the live Preact app in a browser tab open on the Vite dev server (preact-devtools-overlay): problems, errors, the component tree, render reasons, effects and signals. Start with get_problems: it ranks what is wrong and says what to call next. The page must be open in a browser; if a tool says no tab is connected, call open_page (headless) or ask the user to open it. To reproduce a bug: interact (click/type), which reports what the interaction caused. To verify a fix: save the file, then after_edit. Component ids change on every page load: get them from get_tree or find, or use component names and CSS selectors. To see what something re-rendered and why: mark, let it happen, then get_renders with since.`;
+const INSTRUCTIONS = `Reads the live Preact app in a browser tab open on the Vite dev server (preact-devtools-overlay): problems, errors, the component tree, render reasons, effects and signals. Start with get_problems: it ranks what is wrong and says what to call next. The page must be open in a browser; if a tool says no tab is connected, call open_page (headless) or ask the user to open it. To reproduce a bug: get_dom to see the elements and their selectors, then interact (click/type), which reports what the interaction caused. To verify a fix: save the file, then after_edit. Component ids change on every page load: get them from get_tree or find, or use component names and CSS selectors. To see what something re-rendered and why: mark, let it happen, then get_renders with since.`;
 
 function truncate(text: string): string {
 	if (text.length <= MAX_TOOL_TEXT) return text;

@@ -210,6 +210,7 @@ export function preactDevtoolsOverlay(
 	// Vite's own endpoint (its error overlay uses it), under `base`.
 	let openInEditor: string | null = null;
 	let serve = false;
+	let projectRoot = "";
 	// Vite DevTools hosts the panel in its dock (see `devtools.setup` below).
 	let inViteDevTools = false;
 	let dockUrl = DOCK_URL;
@@ -265,6 +266,7 @@ export function preactDevtoolsOverlay(
 		},
 
 		configResolved(config) {
+			projectRoot = typeof config.root === "string" ? toPosix(config.root) : "";
 			const base = /^\//.test(config.base) ? config.base : "/";
 			openInEditor = config.command === "serve" ? `${base.replace(/\/?$/, "/")}__open-in-editor` : null;
 			dockUrl = `${base.replace(/\/?$/, "")}${DOCK_URL}`;
@@ -294,7 +296,11 @@ export function preactDevtoolsOverlay(
 			if (id === CONFIG_ID) {
 				// Its own module: imports are evaluated in order, so this runs
 				// before the client reads the config.
-				const config = { agentApi, ...(openInEditor ? { openInEditor } : {}) };
+				const config = {
+					agentApi,
+					...(openInEditor ? { openInEditor } : {}),
+					...(serve && agentApi && projectRoot ? { root: projectRoot } : {}),
+				};
 				return `window.__PREACT_DEVTOOLS_OVERLAY_CONFIG__ = ${JSON.stringify(config)};\n`;
 			}
 			if (id === DOCK_ID) return dockModule(overlay === false || overlay === true ? {} : overlay);

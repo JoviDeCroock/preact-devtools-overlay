@@ -466,3 +466,212 @@ describe("instrumentRenders", () => {
 		expect(rendering.component).toBeNull();
 	});
 });
+
+describe("RingBuffer.bump", () => {
+	it("moves an item to the end under a new sequence number", () => {
+		const b = new RingBuffer<string>(5);
+		const a = b.push("a");
+		b.push("b");
+		const moved = b.bump(a, v => `${v}2`);
+		expect(moved).toBe(3);
+		expect(b.read().map(i => [i.seq, i.value])).toEqual([
+			[2, "b"],
+			[3, "a2"],
+		]);
+		expect(b.bump(99, v => v)).toBeNull();
+		// Only within the newest `within` items.
+		b.push("c");
+		expect(b.bump(2, v => v, 1)).toBeNull();
+	});
+});
+
+describe("source maps", () => {
+	it("decodes mappings and maps a position back to the source", async () => {
+		const { decodeMappings, createSourceMapper } = await import("../src/agent/source-map");
+		// Line 1: [0,0,0,0]; line 2: [2,0,2,4] (gen col 2 → src line 3, col 5).
+		expect(decodeMappings("AAAA;EAEI")).toEqual([[[0, 0, 0, 0]], [[2, 0, 2, 4]]]);
+		const map = btoa(JSON.stringify({ version: 3, sources: ["app.tsx"], mappings: "AAAA;EAEI" }));
+		const origin = "http://localhost:5173";
+		vi.stubGlobal("location", { origin });
+		try {
+			const mapper = createSourceMapper(async () => `code\n//# sourceMappingURL=data:application/json;base64,${map}`);
+			const stack = `Error: x\n    at f (${origin}/src/app.tsx?t=1:2:3)\n    at g (${origin}/node_modules/.vite/deps/preact.js:1:1)`;
+			expect(await mapper.resolve(stack)).toBe(true);
+			expect(mapper.rewrite(stack)).toBe(
+				`Error: x\n    at f (${origin}/src/app.tsx:3:5)\n    at g (${origin}/node_modules/.vite/deps/preact.js:1:1)`,
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
+describe("error helpers", () => {
+	it("formats console arguments and cleans stacks", async () => {
+		const { formatConsoleArgs, cleanStack, relativeUrl } = await import("../src/agent/errors");
+		expect(formatConsoleArgs(["%s is %d%c", "x", 3, "color: red", { a: 1 }])).toBe('x is 3 {"a":1}');
+		expect(formatConsoleArgs([new TypeError("bad"), "more"])).toBe("TypeError: bad more");
+		expect(relativeUrl("at f (http://localhost:5173/src/a.tsx?t=17:1:2)", "http://localhost:5173")).toBe("at f (src/a.tsx:1:2)");
+		expect(
+			cleanStack(
+				"TypeError: x\n    at f (http://x/src/a.tsx:1:2)\n    at y (http://x/node_modules/preact-devtools-overlay/dist/client.js:9:9)",
+			),
+		).toEqual(["at f (http://x/src/a.tsx:1:2)"]);
+	});
+});
+
+describe("HMR log", () => {
+	async function setup(storage: Map<string, string> | null = null) {
+		const { createHmrLog, createErrorLog } = await import("../src/agent/errors");
+		let seq = 0;
+		const next = () => ++seq;
+		const hmr = new RingBuffer<any>(50, next);
+		const errors = createErrorLog(new RingBuffer<any>(50, next));
+		const store = storage && {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => void storage.set(k, v),
+			removeItem: (k: string) => void storage.delete(k),
+		};
+		const log = createHmrLog(hmr, errors, { currentSeq: () => seq, storage: store });
+		const handlers = new Map<string, (data: any) => void>();
+		log.connect({ on: (event, cb) => void handlers.set(event, cb) });
+		const update = (path: string) => {
+			const payload = { updates: [{ type: "js-update", path }] };
+			handlers.get("vite:beforeUpdate")!(payload);
+			handlers.get("vite:afterUpdate")!(payload);
+		};
+		return { log, hmr, handlers, update, next };
+	}
+	const settle = () => new Promise(r => setTimeout(r, 70));
+
+	it("picks up updates that landed before the wait, once", async () => {
+		const { log, update } = await setup();
+		update("/src/a.tsx");
+		update("/src/b.tsx");
+		await settle();
+		const result = await log.waitForUpdate(10);
+		expect(result).toMatchObject({ kind: "update", files: ["/src/a.tsx", "/src/b.tsx"], count: 2 });
+		expect(result!.agoMs).toBeGreaterThanOrEqual(0);
+		// Reported: the next wait needs a new update.
+		expect(await log.waitForUpdate(10)).toBeNull();
+		const waiting = log.waitForUpdate(1000);
+		update("/src/c.tsx");
+		expect(await waiting).toMatchObject({ kind: "update", files: ["/src/c.tsx"] });
+		expect(log.lastUpdate()!.value.appliedSeq).toBeGreaterThanOrEqual(log.lastUpdate()!.seq);
+	});
+
+	it("waits for an update that is still being applied", async () => {
+		const { log, handlers } = await setup();
+		const payload = { updates: [{ type: "js-update", path: "/src/a.tsx" }] };
+		handlers.get("vite:beforeUpdate")!(payload);
+		const waiting = log.waitForUpdate(1000);
+		handlers.get("vite:afterUpdate")!(payload);
+		expect(await waiting).toMatchObject({ kind: "update", files: ["/src/a.tsx"] });
+	});
+
+	it("reports a Vite error, and a full reload on the page that loads after it", async () => {
+		const storage = new Map<string, string>();
+		const first = await setup(storage);
+		first.handlers.get("vite:error")!({ err: { message: "Unexpected token", id: "/src/a.tsx" } });
+		expect(await first.log.waitForUpdate(10)).toMatchObject({ kind: "error" });
+		first.handlers.get("vite:beforeFullReload")!({ path: "/src/main.tsx" });
+		expect(storage.size).toBe(1);
+		// The reloaded page.
+		const second = await setup(storage);
+		expect(storage.size).toBe(0);
+		expect(await second.log.waitForUpdate(10)).toMatchObject({ kind: "reload", files: ["/src/main.tsx"] });
+		expect(second.log.lastUpdate()!.value.kind).toBe("full-reload");
+	});
+});
+
+describe("render sink", () => {
+	it("doesn't collapse repeats across a code change", async () => {
+		const { createRenderSink } = await import("../src/agent/render-buffer");
+		let seq = 0;
+		const buffer = new RingBuffer<any>(50, () => ++seq);
+		let boundary = 0;
+		const push = createRenderSink(buffer, () => boundary);
+		const component = {};
+		const entry = (commit: number): any => ({
+			name: "Loop",
+			reason: "hooks",
+			reasons: ["hooks"],
+			hooks: [{ key: "n", prev: 1, next: 1 }],
+			component: new WeakRef(component),
+			commit,
+			time: commit,
+			durationMs: 0,
+		});
+		push({ ...entry(0), reason: "mount", reasons: ["mount"] });
+		for (let i = 1; i <= 3; i++) push(entry(i));
+		boundary = ++seq;
+		for (let i = 4; i <= 6; i++) push(entry(i));
+		const rows = buffer.read({}).map(r => r.value);
+		expect(rows.map(r => r.repeat ?? 1)).toEqual([1, 3, 3]);
+	});
+
+	it("keeps quick renders from separate user events apart", async () => {
+		const { createRenderSink } = await import("../src/agent/render-buffer");
+		let seq = 0;
+		const buffer = new RingBuffer<any>(50, () => ++seq);
+		let events = 0;
+		const push = createRenderSink(buffer, () => 0, () => events);
+		const component = {};
+		const entry = (commit: number): any => ({
+			name: "Counter",
+			reason: "hooks",
+			reasons: ["hooks"],
+			hooks: [{ key: "count", prev: commit - 1, next: commit }],
+			component: new WeakRef(component),
+			commit,
+			time: commit,
+			durationMs: 0,
+		});
+		push({ ...entry(0), reason: "mount", reasons: ["mount"] });
+		// Three clicks in quick succession: three lines.
+		for (let i = 1; i <= 3; i++) {
+			events++;
+			push(entry(i));
+		}
+		expect(buffer.read({}).map(r => r.value.repeat ?? 1)).toEqual([1, 1, 1, 1]);
+		// Renders with new values and no event in between: a loop, joining the last line.
+		for (let i = 4; i <= 6; i++) push(entry(i));
+		expect(buffer.read({}).map(r => r.value.repeat ?? 1)).toEqual([1, 1, 1, 4]);
+	});
+});
+
+describe("error log", () => {
+	it("marks a failed response.json() the app caught and logged as handled", async () => {
+		const { createErrorLog } = await import("../src/agent/errors");
+		const buffer = new RingBuffer<any>(50, (() => {
+			let n = 0;
+			return () => ++n;
+		})());
+		const log = createErrorLog(buffer);
+		class FakeResponse {
+			status = 200;
+			url = "http://localhost/api/notes";
+			headers = { get: () => "text/html" };
+			json() {
+				return Promise.reject(new SyntaxError("Unexpected token '<'"));
+			}
+		}
+		const noop = () => {};
+		const win: any = {
+			addEventListener: noop,
+			removeEventListener: noop,
+			console: { error: noop, warn: noop, log: noop, info: noop, debug: noop },
+			Response: FakeResponse,
+		};
+		const uninstall = log.install(win);
+		try {
+			await new FakeResponse().json().catch(err => win.console.warn("Could not load notes:", err));
+			await new Promise(r => setTimeout(r, 0));
+			const rows = buffer.read({}).map(r => r.value);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ kind: "network", handled: "console.warn" });
+		} finally {
+			uninstall();
+		}
+	});
+});

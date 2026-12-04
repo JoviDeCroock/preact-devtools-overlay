@@ -122,6 +122,13 @@ also exposes the devtools as plain data:
 
 ```js
 const api = window.__PREACT_DEVTOOLS_OVERLAY__.api;
+api.getProblems({ format: "text" });      // what's wrong, most severe first: errors, render loops,
+                                          // unstable effect deps, index keys, remounts, leaks, slow renders
+api.getErrors({ format: "text" });        // render/effect/handler errors, rejections, failed fetches,
+                                          // console.error, Vite errors, with component and source line
+api.getDom({ format: "text" });           // headings and controls, with a target for interact()
+await api.interact({ action: "click", target: "text=Save" }); // plays the user, reports what it caused
+await api.afterEdit();                    // after saving a file: errors, renders, problems since the HMR update
 api.getTree({ format: "text" });          // indented component tree
 api.inspect("[data-testid=save]");        // props, state, hooks, signals, source location
 const since = api.mark();
@@ -181,11 +188,13 @@ Or in `.mcp.json` (most other clients use the same shape):
 }
 ```
 
-Tools: `list_tabs`, `get_tree`, `find`, `inspect`, `why_did_render`,
-`get_renders`, `mark`, `get_signals`, `get_signal_updates`,
-`get_signal_graph`, `get_leaks`, `get_remounts`, `status` and `update`.
-They return the compact text
-format by default.
+Tools: `get_problems` (start here), `get_errors`, `after_edit`, `interact`,
+`get_dom`, `get_network`, `get_console`, `reload`, `open_page` (opens the app
+in a headless Chromium when the project has Playwright), `list_tabs`,
+`get_tree`, `find`, `inspect`, `why_did_render`, `get_renders`, `mark`,
+`get_signals`, `get_signal_updates`, `get_signal_graph`, `get_leaks`,
+`get_remounts`, `status` and `update`. They return the compact text format
+by default.
 
 - **Finding the dev server.** On startup the dev server writes its URL, its
   root and a random token to a file in your user's cache directory
@@ -211,8 +220,9 @@ format by default.
   Other processes running on your machine are trusted, as Vite trusts them.
   Set
   `agentBridge: { allowRemote: true }` to accept both from the network; the
-  token is still required. `update()` changes app state, so the bridge
-  refuses it unless you set `agentBridge: { allowUpdate: true }`.
+  token is still required. `update()`, `interact()` and `reload()` change
+  the page, so the bridge refuses them unless you set
+  `agentBridge: { allowUpdate: true }`.
   `agentBridge: false` turns the endpoints off.
 - **Limits.** The page must be open, and answer within 10 seconds
   (`agentBridge.timeout`); a tab paused in the debugger or frozen in the

@@ -33,7 +33,7 @@ export interface RenderObserver {
 	/** Updated while a component renders; read by the signal registry. */
 	rendering?: RenderContext;
 	onRerender?(component: object): void;
-	onUnmount?(component: object): void;
+	onUnmount?(component: object, name: string): void;
 	/** Filled with hook names (by component, then hook index). */
 	hookNames?: WeakMap<object, Map<number, string>>;
 	/** A component threw while rendering, or in an effect/lifecycle method. */
@@ -199,12 +199,17 @@ export function instrumentRenders(
 		const wrapped = function (this: unknown, ...args: unknown[]) {
 			if (rendering) rendering.suspended++;
 			const outer = runningEffect;
+			const outerOwner = rendering?.effectOwner ?? null;
 			runningEffect = active ? info : null;
+			if (rendering && info && active) rendering.effectOwner = { component: info.component, name: info.name };
 			try {
 				return fn.apply(this, args);
 			} finally {
 				runningEffect = outer;
-				if (rendering) rendering.suspended--;
+				if (rendering) {
+					rendering.suspended--;
+					rendering.effectOwner = outerOwner;
+				}
 			}
 		};
 		(wrapped as any)[WRAPPED] = fn;
@@ -621,7 +626,7 @@ export function instrumentRenders(
 				snapshots.delete(c);
 				renderStart.delete(c);
 				try {
-					observer.onUnmount?.(c);
+					observer.onUnmount?.(c, bindings.getDisplayName(vnode, config));
 				} catch {
 					// ignore
 				}

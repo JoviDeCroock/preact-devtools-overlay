@@ -96,6 +96,15 @@ describe("MCP server", () => {
 		const res: any = await handle(rpc(1, "tools/list"));
 		const names = res.result.tools.map((t: any) => t.name);
 		expect(names).toEqual([
+			"get_problems",
+			"get_errors",
+			"after_edit",
+			"interact",
+			"get_dom",
+			"get_network",
+			"get_console",
+			"reload",
+			"open_page",
 			"list_tabs",
 			"get_tree",
 			"find",
@@ -114,8 +123,8 @@ describe("MCP server", () => {
 		for (const tool of res.result.tools) {
 			expect(tool.description.length).toBeGreaterThan(50);
 			expect(tool.inputSchema.type).toBe("object");
-			expect(tool.annotations.readOnlyHint).toBe(tool.name !== "update");
-			if (tool.name !== "list_tabs") expect(tool.inputSchema.properties.tab).toBeDefined();
+			expect(tool.annotations.readOnlyHint).toBe(!["update", "interact", "reload", "open_page"].includes(tool.name));
+			if (tool.name !== "list_tabs" && tool.name !== "open_page") expect(tool.inputSchema.properties.tab).toBeDefined();
 		}
 	});
 
@@ -368,5 +377,46 @@ describe("bridge client", () => {
 			throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
 		});
 		await expect(createBridgeClient({ root }).tabs()).rejects.toThrow(/Could not reach the dev server at http:\/\/127.0.0.1:9 \(ECONNREFUSED\).*no longer running/);
+	});
+});
+
+describe("MCP diagnostics tools", () => {
+	it("passes a longer timeout for after_edit and recovers from a full reload", async () => {
+		const calls: any[] = [];
+		let reloaded = false;
+		const bridge = {
+			async call(method: string, args: unknown[], tab?: string, options?: { timeout?: number }) {
+				calls.push({ method, args, tab, options });
+				if (method === "afterEdit" && !reloaded) {
+					reloaded = true;
+					throw new Error("Tab 1 (http://localhost/) closed before it answered.");
+				}
+				return {
+					result: "The page did a full reload after the edit (/src/main.tsx), so its state was reset.",
+					tab: { id: "2", url: "http://localhost/", title: "" },
+				};
+			},
+			async tabs() {
+				return [{ id: "2", url: "http://localhost/", title: "", visible: true, focused: true, top: true, default: true }];
+			},
+		};
+		const { handle } = createMcpServer({ bridge: bridge as any });
+		const res: any = await handle(rpc(1, "tools/call", { name: "after_edit", arguments: { timeout: 5000 } }));
+		expect(calls[0]).toMatchObject({ method: "afterEdit", args: [{ timeout: 5000, format: "text" }], options: { timeout: 20000 } });
+		// The reloaded page knows it reloaded: afterEdit there reports it.
+		expect(calls[1]).toMatchObject({ method: "afterEdit", args: [{ timeout: 5000, format: "text" }] });
+		expect(res.result.content[0].text).toMatch(/^The page did a full reload after the edit \(\/src\/main\.tsx\)/);
+	}, 10_000);
+
+	it("sends interact steps and get_renders' summary format through", async () => {
+		const { bridge, calls } = fakeBridge({ interact: "Clicked <button>.", getRenders: "1 render" });
+		const { handle } = createMcpServer({ bridge });
+		const steps = [{ action: "click", target: "text=Save" }];
+		await handle(rpc(1, "tools/call", { name: "interact", arguments: { steps } }));
+		await handle(rpc(2, "tools/call", { name: "get_renders", arguments: { format: "summary" } }));
+		expect(calls.map((c: any) => [c.method, c.args])).toEqual([
+			["interact", [steps, { format: "text" }]],
+			["getRenders", [{ format: "summary" }]],
+		]);
 	});
 });

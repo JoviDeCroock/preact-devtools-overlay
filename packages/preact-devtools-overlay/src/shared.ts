@@ -22,6 +22,8 @@ export interface OverlayClientConfig {
 	 * `__open-in-editor`; without it, "Open in editor" isn't offered.
 	 */
 	openInEditor?: string;
+	/** The Vite root (dev only), so the agent API can show project-relative paths. */
+	root?: string;
 }
 
 export interface OverlayClientState {

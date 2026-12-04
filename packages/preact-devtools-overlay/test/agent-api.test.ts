@@ -364,7 +364,7 @@ describe("agent API", () => {
 		expect(leaks.some(l => l.owner.name === "Fine")).toBe(false);
 		expect(api.getLeaks({ format: "text" })).toContain("Leaky: 5 effects (leakyEffect) still running after it unmounted");
 
-		// Two instances of the same component are two groups.
+		// Unmounted instances of one component share a row.
 		function Twice() {
 			signals.effect(() => void source.value, { name: "twice" });
 			return null;
@@ -372,7 +372,8 @@ describe("agent API", () => {
 		preact.render(h("div", null, h(Twice, null), h(Twice, null)), container);
 		preact.render(null, container);
 		await flush();
-		expect((api.getLeaks() as any[]).filter(l => l.owner.name === "Twice").map(l => l.count)).toEqual([1, 1]);
+		expect((api.getLeaks() as any[]).filter(l => l.owner.name === "Twice")).toMatchObject([{ count: 2, instances: 2 }]);
+		expect(api.getLeaks({ format: "text" })).toContain("Twice (2 unmounted instances): 2 effects (twice) still running");
 
 		// The inventory has every signal, read or not.
 		const unread = signals.signal(1, { name: "neverRead" });
