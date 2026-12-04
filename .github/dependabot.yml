@@ -16,6 +16,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The devtools UI bundles Preact from the package's devDependencies, and
+      # upstream preact-devtools is still built against Preact 10. Apps on
+      # Preact 11 are covered by the CI matrix (`pnpm use-preact`).
+      - dependency-name: preact
+        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-patch:
         patterns:

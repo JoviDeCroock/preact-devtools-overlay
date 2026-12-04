@@ -70,7 +70,7 @@
 	},
 	"dependencies": {
 		"@preact/signals-debug": "^1.5.0",
-		"magic-string": "^0.30.21"
+		"magic-string": "^1.4.5"
 	},
 	"peerDependencies": {
 		"@preact/signals-core": ">=1.12.2",
@@ -87,12 +87,12 @@
 	},
 	"devDependencies": {
 		"@preact/signals": "2.11.4",
-		"@types/node": "^22.0.0",
+		"@types/node": "^26.6.6",
 		"errorstacks": "^2.4.2",
 		"jsdom": "^31.0.1",
 		"lightningcss": "^1.33.0",
 		"preact": "10.29.8",
-		"typescript": "^5.9.0",
+		"typescript": "^7.0.2",
 		"vite": "^8.3.8",
 		"vitest": "^5.1.0"
 	}
