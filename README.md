@@ -37,7 +37,11 @@ export default defineConfig({
 	plugins: [
 		// The overlay plugin imports `preact/debug` and names hooks itself.
 		preact({ devToolsEnabled: false }),
-		preactDevtoolsOverlay(),
+		preactDevtoolsOverlay({
+			// Lets your coding agent click, reload and edit state in the page.
+			// Leave it out to keep agents read-only.
+			agentBridge: { allowUpdate: true },
+		}),
 	],
 });
 ```

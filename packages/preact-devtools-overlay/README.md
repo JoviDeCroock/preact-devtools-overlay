@@ -9,7 +9,12 @@ import preact from "@preact/preset-vite";
 import { preactDevtoolsOverlay } from "preact-devtools-overlay/vite";
 
 export default {
-	plugins: [preact({ devToolsEnabled: false }), preactDevtoolsOverlay()],
+	plugins: [
+		preact({ devToolsEnabled: false }),
+		// allowUpdate lets your coding agent click, reload and edit state in
+		// the page. Leave it out to keep agents read-only.
+		preactDevtoolsOverlay({ agentBridge: { allowUpdate: true } }),
+	],
 };
 ```
 
