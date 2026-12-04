@@ -49,8 +49,9 @@ export interface PreactDevtoolsOverlayOptions {
 	hookNames?: boolean;
 	/**
 	 * Enable the Signals panel by importing `@preact/signals-debug`.
-	 * `"auto"` (default) enables it when `@preact/signals` or
-	 * `@preact/signals-core` can be resolved from the project root.
+	 * `"auto"` (default) enables it when `@preact/signals` is installed, or
+	 * `@preact/signals-core` is installed and listed in the app's (or the
+	 * workspace root's) `package.json`.
 	 */
 	signals?: boolean | "auto";
 	/**
@@ -140,6 +141,39 @@ function hasPackage(dir: string, name: string): boolean {
 	}
 }
 
+const DEPENDENCY_FIELDS = [
+	"dependencies",
+	"devDependencies",
+	"peerDependencies",
+	"optionalDependencies",
+] as const;
+
+/** Whether a `package.json` from `dir` upwards (app or workspace root) lists `name`. */
+function declaresPackage(dir: string, name: string): boolean {
+	let current = path.resolve(dir);
+	while (true) {
+		try {
+			const pkg = JSON.parse(fs.readFileSync(path.join(current, "package.json"), "utf8"));
+			if (DEPENDENCY_FIELDS.some(field => pkg?.[field]?.[name] !== undefined)) return true;
+		} catch {}
+		const parent = path.dirname(current);
+		if (parent === current) return false;
+		current = parent;
+	}
+}
+
+/**
+ * Whether the app uses signals. `@preact/signals-core` alone isn't enough:
+ * this package depends on `@preact/signals-debug`, which pulls it in, and
+ * npm/yarn hoist it next to the app's own dependencies.
+ */
+function usesSignals(root: string): boolean {
+	return (
+		hasPackage(root, "@preact/signals") ||
+		(hasPackage(root, "@preact/signals-core") && declaresPackage(root, "@preact/signals-core"))
+	);
+}
+
 export function preactDevtoolsOverlay(
 	options: PreactDevtoolsOverlayOptions = {},
 ): Plugin[] {
@@ -183,9 +217,7 @@ export function preactDevtoolsOverlay(
 			agentApi = options.agentApi ?? serve;
 			if (signals === "auto") {
 				const root = path.resolve(userConfig.root ?? process.cwd());
-				enableSignals =
-					hasPackage(root, "@preact/signals") ||
-					hasPackage(root, "@preact/signals-core");
+				enableSignals = usesSignals(root);
 			}
 			signalsPackage = null;
 			if (enableSignals && agentApi) {

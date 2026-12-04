@@ -261,4 +261,33 @@ describe("preactDevtoolsOverlay()", () => {
 		const { code: none } = await entryFor({}, "/");
 		expect(none).not.toContain("signals-debug");
 	});
+
+	it("ignores a hoisted @preact/signals-core the app doesn't depend on", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pdo-hoisted-"));
+		try {
+			// npm/yarn layout: our own dependency's signals-core next to the app's deps.
+			const core = path.join(root, "node_modules/@preact/signals-core");
+			fs.mkdirSync(core, { recursive: true });
+			fs.writeFileSync(path.join(core, "package.json"), '{"name":"@preact/signals-core"}');
+			const writeApp = (deps: Record<string, string>) =>
+				fs.writeFileSync(
+					path.join(root, "package.json"),
+					JSON.stringify({ name: "app", devDependencies: { "preact-devtools-overlay": "*", ...deps } }),
+				);
+
+			writeApp({});
+			const { code: hoisted, config } = await entryFor({}, root);
+			expect(hoisted).not.toContain("signals-debug");
+			expect(config.optimizeDeps.include).not.toContain("@preact/signals-core");
+
+			// The app uses signals-core directly, from a subdirectory (monorepo app).
+			writeApp({ "@preact/signals-core": "^1.12.2" });
+			const app = path.join(root, "apps/web");
+			fs.mkdirSync(app, { recursive: true });
+			const { code: direct } = await entryFor({}, app);
+			expect(direct).toContain("signals-debug");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
