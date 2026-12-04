@@ -60,10 +60,9 @@ jobs:
     name: Publish
     needs: release
     if: needs.release.outputs.should_publish == 'true'
-    # Restricted to `main` (repo Settings → Environments). Add yourself as a
-    # required reviewer there once the repo is public: GitHub doesn't offer
-    # required reviewers for private repos on this plan. Until then the
-    # human gate is `npm stage approve`.
+    # Restricted to `main` with a required reviewer (repo Settings →
+    # Environments), and npm's trusted publisher is bound to this environment.
+    # A second human gate is `npm stage approve`.
     environment:
       name: npm
       url: https://www.npmjs.com/package/preact-devtools-overlay

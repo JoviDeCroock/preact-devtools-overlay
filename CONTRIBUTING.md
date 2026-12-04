@@ -22,4 +22,5 @@ A user-facing change needs a changeset: `pnpm changeset`. See
 
 Vendored upstream code is checked with `pnpm check-upstream`. Pins live in
 `upstream.json`, and each vendored directory has an `UPSTREAM.md`. To pull a
-new commit, see [Upstream code](README.md#upstream-code).
+new commit, change a patch, or work on replacing the vendored code with
+published packages, see [`UPSTREAM.md`](UPSTREAM.md).

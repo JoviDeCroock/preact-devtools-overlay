@@ -430,19 +430,14 @@ parts.
 
 The devtools UIs are vendored from upstream at pinned commits (see
 [`upstream.json`](./upstream.json)) into
-`packages/preact-devtools-overlay/vendor/`. Both upstreams support being
-embedded in a shadow root (preactjs/preact-devtools#527,
-preactjs/signals#1005), so there are currently no local patches. If one is
-needed again, put it in `patches/<name>/*.patch`. The sync script applies
-patches in lexical order, and `vendor/` is committed with them applied.
+`packages/preact-devtools-overlay/vendor/`, with local patches in
+`patches/<name>/*.patch`. [`UPSTREAM.md`](./UPSTREAM.md) explains what's
+vendored, how to update it, and the steps to replace it with published
+packages.
 
 ```sh
-# Update upstream: bump the ref in upstream.json, then
-pnpm sync-upstream            # re-vendor + re-apply patches (fails loudly if one doesn't apply)
-
-# Change a patch: edit the files in vendor/ directly, then
-pnpm update-patches           # rewrite patches/<name>/*.patch from vendor/ vs. pristine upstream
-
+pnpm sync-upstream            # after bumping a ref in upstream.json
+pnpm update-patches           # after editing files in vendor/
 pnpm check-upstream           # (CI) verify vendor/ == upstream + patches
 ```
 
@@ -490,11 +485,27 @@ Releases go through [changesets](https://github.com/changesets/changesets):
 1. Every PR that changes the package adds a changeset (`pnpm changeset`).
 2. On `main`, the Release workflow keeps a "Version Packages" PR open that
    bumps the version and writes `CHANGELOG.md`.
-3. Merging that PR runs the `publish` job in the `npm` environment (only
-   allowed from `main`). It *stages* the new version on npm via trusted
-   publishing (OIDC, no token) and creates the git tag and GitHub release.
+3. Merging that PR runs the `publish` job in the `npm` environment. The
+   environment only allows `main` and waits for a required reviewer to
+   approve the deployment. The job then *stages* the new version on npm via
+   trusted publishing (OIDC, no token), with provenance, and creates the git
+   tag and GitHub release.
 4. Approve the staged version with `npm stage approve <stage-id>` (the id is
    in the job log).
+
+Trusted publishing setup, for reference (already done):
+
+- On npmjs.com, the package's Settings → Trusted Publisher: GitHub Actions,
+  repository `JoviDeCroock/preact-devtools-overlay`, workflow `release.yml`,
+  environment `npm`, permission "npm stage publish". npm validates the
+  configuration on the first publish through it.
+- On GitHub, the `npm` environment (Settings → Environments): deployment
+  branches limited to `main`, and a required reviewer.
+- The `publish` job has `id-token: write` and uses npm 11.15 (`npm stage`
+  needs it). The package's `repository.url` must match the GitHub repository
+  for provenance.
+- Once trusted publishing works, set the package's Publishing access on npm
+  to "Require two-factor authentication and disallow tokens".
 
 ## License
 
