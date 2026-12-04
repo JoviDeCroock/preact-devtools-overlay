@@ -1,5 +1,6 @@
 import { parseAst } from "vite";
 import { describe, expect, it } from "vitest";
+import { depNames, nameDeps } from "../src/agent/deps";
 import { transformHookNames } from "../src/hook-names";
 import { preactDevtoolsOverlay } from "../src/vite";
 
@@ -133,12 +134,222 @@ describe("preactDevtoolsOverlay() hook names", () => {
 	});
 
 	it("can be turned off", () => {
-		expect(preactDevtoolsOverlay({ hookNames: false }).map(p => p.name)).toEqual(["preact-devtools-overlay"]);
+		expect(transform({ hookNames: false })(code, "/app/src/main.tsx")).toBeNull();
+		expect(preactDevtoolsOverlay({ hookNames: false, signalNames: false }).map(p => p.name)).toEqual([
+			"preact-devtools-overlay",
+		]);
 	});
 
 	it("pre-bundles preact/devtools for the injected import", () => {
 		const plugin = preactDevtoolsOverlay({ signals: false })[0] as any;
 		const config = plugin.config({ root: "/nowhere" }, { command: "serve", mode: "development" });
 		expect(config.optimizeDeps.include).toContain("preact/devtools");
+	});
+});
+
+describe("transformHookNames() signals", () => {
+	const run = (code: string) => transformHookNames(code, parseAst, { signals: true })?.code ?? null;
+
+	it("passes the variable name as the signal's name option", () => {
+		const code = [
+			`import { signal, computed, useSignal, useComputed } from "@preact/signals";`,
+			`const query = signal("");`,
+			`const total = computed(() => query.value.length);`,
+			`export function App() {`,
+			`  const x = useSignal(0);`,
+			`  const empty = useSignal();`,
+			`  const doubled = useComputed(() => x.value * 2);`,
+			`}`,
+		].join("\n");
+		expect(run(code)).toBe(
+			[
+				`import { signal, computed, useSignal, useComputed } from "@preact/signals";`,
+				`const query = signal("", { name: "query" });`,
+				`const total = computed(() => query.value.length, { name: "total" });`,
+				`export function App() {`,
+				`  const x = useSignal(0, { name: "x" });`,
+				`  const empty = useSignal(undefined, { name: "empty" });`,
+				`  const doubled = useComputed(() => x.value * 2, { name: "doubled" });`,
+				`}`,
+			].join("\n"),
+		);
+	});
+
+	it("accepts @preact/signals-core and aliased imports", () => {
+		expect(run(`import { signal as s } from "@preact/signals-core";\nconst count = s(0);`)).toContain(
+			`const count = s(0, { name: "count" });`,
+		);
+		expect(run(`import { computed as c } from "@preact/signals";\nlet sum;\nsum = c(() => 1);`)).toContain(
+			`sum = c(() => 1, { name: "sum" });`,
+		);
+	});
+
+	it("names object properties, member assignments and class fields", () => {
+		const out = run(
+			[
+				`import { signal } from "@preact/signals";`,
+				`const store = { todos: signal([]), "filter": signal("all") };`,
+				`this.count = signal(0);`,
+				`class Model { selected = signal(null); }`,
+			].join("\n"),
+		)!;
+		expect(out).toContain(`todos: signal([], { name: "todos" })`);
+		expect(out).toContain(`"filter": signal("all", { name: "filter" })`);
+		expect(out).toContain(`this.count = signal(0, { name: "count" });`);
+		expect(out).toContain(`selected = signal(null, { name: "selected" });`);
+		expect(() => parseAst(out)).not.toThrow();
+	});
+
+	it("leaves calls with options, without a name, or from elsewhere alone", () => {
+		// Options already passed.
+		expect(run(`import { signal } from "@preact/signals";\nconst a = signal(0, { watched() {} });`)).toBeNull();
+		expect(run(`import { signal } from "@preact/signals";\nconst a = signal(...args);`)).toBeNull();
+		// Not assigned to a plain name.
+		expect(
+			run(
+				`import { signal } from "@preact/signals";\nlist.push(signal(0));\nconst [a] = [signal(1)];\nconst { b } = signal(2);\nobj[k] = signal(3);\nx += signal(4);`,
+			),
+		).toBeNull();
+		// Not from @preact/signals.
+		expect(run(`import { signal } from "./signal";\nconst a = signal(0);`)).toBeNull();
+		expect(run(`import type { signal } from "@preact/signals";\nconst a = signal(0);`)).toBeNull();
+		// Not a signal.
+		expect(run(`import { effect } from "@preact/signals";\nconst dispose = effect(() => {});`)).toBeNull();
+	});
+
+	it("is off unless asked for", () => {
+		expect(transformHookNames(`import { signal } from "@preact/signals";\nconst a = signal(0);`, parseAst)).toBeNull();
+	});
+
+	it("composes with hook names at the same offset", () => {
+		const out = transformHookNames(
+			`import { useRef } from "preact/hooks";\nimport { useSignal } from "@preact/signals";\nconst a = useSignal(useRef());`,
+			parseAst,
+			{ hooks: true, signals: true },
+		)!.code;
+		expect(out).toContain(`const a = useSignal(__pdoHookName(useRef(), ""), { name: "a" });`);
+	});
+});
+
+describe("transformHookNames() deps", () => {
+	const DEPS_IMPORT = `import { nameDeps as __pdoDeps } from "/@preact-devtools-overlay/deps.js";\n`;
+	const run = (code: string) => transformHookNames(code, parseAst, { deps: true })?.code ?? null;
+
+	it("labels array-literal deps with their source text", () => {
+		const code = [
+			`import { useEffect, useLayoutEffect, useMemo, useCallback } from "preact/hooks";`,
+			`export function App({ options, user }) {`,
+			`  useEffect(() => {}, [options, user.id]);`,
+			`  useLayoutEffect(() => {}, [ user?.name ]);`,
+			`  const total = useMemo(() => 1, [options.items.length]);`,
+			`  const onClick = useCallback(() => {}, []);`,
+			`  useEffect(() => {});`,
+			`}`,
+		].join("\n");
+		expect(run(code)).toBe(
+			DEPS_IMPORT +
+				[
+					`import { useEffect, useLayoutEffect, useMemo, useCallback } from "preact/hooks";`,
+					`export function App({ options, user }) {`,
+					`  useEffect(() => {}, __pdoDeps([options, user.id], ["options","user.id"]));`,
+					`  useLayoutEffect(() => {}, __pdoDeps([ user?.name ], ["user?.name"]));`,
+					`  const total = useMemo(() => 1, __pdoDeps([options.items.length], ["options.items.length"]));`,
+					`  const onClick = useCallback(() => {}, []);`,
+					`  useEffect(() => {});`,
+					`}`,
+				].join("\n"),
+		);
+	});
+
+	it("accepts preact/compat, react and aliased imports", () => {
+		expect(run(`import { useEffect as ue } from "preact/compat";\nue(f, [a]);`)).toContain(`ue(f, __pdoDeps([a], ["a"]));`);
+		expect(run(`import { useMemo } from "react";\nuseMemo(f, [a]);`)).toContain(`useMemo(f, __pdoDeps([a], ["a"]));`);
+	});
+
+	it("collapses whitespace and caps names at 40 characters", () => {
+		const out = run(
+			`import { useEffect } from "preact/hooks";\nuseEffect(f, [\n  a +\n    b,\n  someObject.withAVeryLongPropertyName.andAnotherOne.value,\n]);`,
+		)!;
+		expect(out).toContain(`["a + b","someObject.withAVeryLongPropertyName.an…"]`);
+		expect(() => parseAst(out)).not.toThrow();
+	});
+
+	it("leaves non-literal, spread and already labelled deps alone", () => {
+		expect(run(`import { useEffect } from "preact/hooks";\nuseEffect(f, deps);`)).toBeNull();
+		expect(run(`import { useEffect } from "preact/hooks";\nuseEffect(f, [a, ...rest]);`)).toBeNull();
+		expect(run(`import { useEffect } from "preact/hooks";\nuseEffect(f, [a, , b]);`)).toBeNull();
+		expect(run(`import { useEffect } from "./hooks";\nuseEffect(f, [a]);`)).toBeNull();
+		const once = run(`import { useEffect } from "preact/hooks";\nuseEffect(f, [a]);`)!;
+		expect(run(once)).toBeNull();
+	});
+
+	it("composes with hook names", () => {
+		const out = transformHookNames(
+			`import { useMemo } from "preact/hooks";\nconst total = useMemo(() => a * 2, [a]);`,
+			parseAst,
+			{ hooks: true, deps: true },
+		)!.code;
+		expect(out).toBe(
+			`import { addHookName as __pdoHookName } from "preact/devtools";\n` +
+				DEPS_IMPORT +
+				`import { useMemo } from "preact/hooks";\nconst total = __pdoHookName(useMemo(() => a * 2, __pdoDeps([a], ["a"])), "total");`,
+		);
+	});
+
+	it("picks a helper name the module doesn't use", () => {
+		const out = run(`import { useEffect } from "preact/hooks";\nconst __pdoDeps = 1;\nuseEffect(f, [a]);`)!;
+		expect(out).toContain(`import { nameDeps as __pdoDeps1 }`);
+		expect(out).toContain(`__pdoDeps1([a], ["a"])`);
+	});
+});
+
+describe("nameDeps() / depNames()", () => {
+	it("attaches the names without changing the array", () => {
+		const deps = [1, "x"];
+		expect(nameDeps(deps, ["a", `"x"`])).toBe(deps);
+		expect(depNames(deps)).toEqual(["a", `"x"`]);
+		expect(Object.keys(deps)).toEqual(["0", "1"]);
+		expect(JSON.stringify(deps)).toBe(`[1,"x"]`);
+		// Through the global symbol registry, so it works across bundles.
+		expect((deps as any)[Symbol.for("preact-devtools-overlay.deps")]).toEqual(["a", `"x"`]);
+	});
+
+	it("returns undefined for unlabelled or non-array deps", () => {
+		expect(depNames([1])).toBeUndefined();
+		expect(depNames(undefined)).toBeUndefined();
+		expect(depNames("x")).toBeUndefined();
+		const frozen = Object.freeze([1]);
+		expect(nameDeps(frozen, ["a"])).toBe(frozen);
+		expect(depNames(frozen)).toBeUndefined();
+	});
+});
+
+describe("preactDevtoolsOverlay() signal and deps names", () => {
+	const transform = (options = {}) => {
+		const plugin = preactDevtoolsOverlay(options).find(p => p.name === "preact-devtools-overlay:hook-names") as any;
+		const ctx = { parse: parseAst };
+		return (code: string, id: string) => plugin.transform.call(ctx, code, id)?.code ?? null;
+	};
+	const signals = `import { signal } from "@preact/signals";\nconst query = signal("");`;
+	const deps = `import { useEffect } from "preact/hooks";\nuseEffect(f, [a]);`;
+
+	it("names signals and deps by default, in the app's own modules", () => {
+		const t = transform();
+		expect(t(signals, "/app/src/store.ts")).toContain(`signal("", { name: "query" })`);
+		expect(t(signals, "/app/node_modules/lib/index.js")).toBeNull();
+		expect(t(deps, "/app/src/main.tsx")).toContain(`__pdoDeps([a], ["a"])`);
+	});
+
+	it("turns signal names off with signalNames: false, deps with hookNames: false", () => {
+		expect(transform({ signalNames: false })(signals, "/app/src/store.ts")).toBeNull();
+		const t = transform({ hookNames: false });
+		expect(t(deps, "/app/src/main.tsx")).toBeNull();
+		expect(t(signals, "/app/src/store.ts")).toContain(`{ name: "query" }`);
+	});
+
+	it("resolves the deps helper to dist/deps.js", () => {
+		const id = "/@preact-devtools-overlay/deps.js";
+		expect((preactDevtoolsOverlay()[0] as any).resolveId(id)).toMatch(/[\\/]deps\.js$/);
+		expect((preactDevtoolsOverlay({ hookNames: false })[0] as any).resolveId(id)).toBeUndefined();
 	});
 });
