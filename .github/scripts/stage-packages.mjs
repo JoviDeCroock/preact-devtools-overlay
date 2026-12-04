@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 const root = process.cwd();
@@ -96,8 +96,16 @@ function createGitTag(tagName) {
     runGit(["tag", tagName, "-m", tagName]);
   }
 
-  // changesets/action parses this line, then pushes the tag and creates the GitHub release.
   console.log(`New tag: ${tagName}`);
+}
+
+// changesets/action v2 reads published packages from the NDJSON file in
+// CHANGESETS_OUTPUT (no longer from stdout), then pushes each tag and creates
+// the GitHub release.
+function reportGitTag(packageName, tag) {
+  const output = process.env.CHANGESETS_OUTPUT;
+  if (!output) return;
+  appendFileSync(output, `${JSON.stringify({ type: "git-tag", tag, packageName })}\n`);
 }
 
 // npm refuses `--provenance` for packages built from a private repository, so
@@ -112,6 +120,10 @@ const provenance = repoIsPublic();
 if (!provenance) {
   console.log("Repository is private (or unknown); publishing without provenance.");
 }
+
+// Create the output file even when nothing gets staged: changesets/action
+// warns when a custom publish script leaves it missing.
+if (process.env.CHANGESETS_OUTPUT) appendFileSync(process.env.CHANGESETS_OUTPUT, "");
 
 const staged = [];
 for (const packageJsonPath of packageJsonPaths()) {
@@ -149,6 +161,7 @@ for (const packageJsonPath of packageJsonPaths()) {
   const stageId = result.stdout.match(/"stageId"\s*:\s*"([^"]+)"/)?.[1];
   const tagName = `${pkg.name}@${pkg.version}`;
   createGitTag(tagName);
+  reportGitTag(pkg.name, tagName);
 
   staged.push({
     name: pkg.name,
