@@ -11,7 +11,7 @@ jobs:
   release:
     name: Release
     outputs:
-      has_changesets: ${{ steps.changesets.outputs.hasChangesets }}
+      has_changesets: ${{ steps.changesets.outputs.has-changesets }}
       should_publish: ${{ steps.publish-check.outputs.should_publish }}
     permissions:
       contents: write
@@ -46,16 +46,13 @@ jobs:
         id: changesets
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          version: pnpm run version
-          commitMode: github-api
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          version-script: pnpm run version
 
       # No pending changesets: the Version Packages PR was just merged (or
       # nothing changed). Publish only if package.json has a version npm
       # doesn't know about yet.
       - name: Check for unpublished package versions
-        if: steps.changesets.outputs.hasChangesets == 'false'
+        if: steps.changesets.outputs.has-changesets == 'false'
         id: publish-check
         run: node .github/scripts/has-unpublished-packages.mjs
 
@@ -99,13 +96,8 @@ jobs:
       # No separate build step: stage-packages.mjs stages the package with
       # `pnpm stage publish`, whose prepublishOnly hook runs build.mjs.
 
-      # changesets/action skips `git config user.*` in github-api commit mode,
-      # and checkout uses persist-credentials: false, so no identity is set.
-      # stage-packages.mjs creates annotated tags (`git tag -m`), which require one.
-      - name: Configure git identity
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      # changesets/action v2 sets a github-actions[bot] git identity before it
+      # runs the publish script, which creates annotated tags (`git tag -m`).
 
       # Uses npm trusted publishing (OIDC, `id-token: write`); no NPM_TOKEN.
       # Packages are *staged*, not published: approve them with
@@ -113,8 +105,5 @@ jobs:
       - name: Publish packages
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          publish: node .github/scripts/stage-packages.mjs
-          createGithubReleases: true
-          commitMode: github-api
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          publish-script: node .github/scripts/stage-packages.mjs
+          create-github-releases: true
