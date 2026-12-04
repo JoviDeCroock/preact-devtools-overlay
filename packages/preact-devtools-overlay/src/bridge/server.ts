@@ -264,7 +264,13 @@ export interface AgentBridge {
 	/** Path of `server.json`. */
 	readonly file: string;
 	middleware(req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void): void;
-	call(method: BridgeMethod, args: unknown[], tab?: string, signal?: AbortSignal): Promise<{ status: number; body: unknown }>;
+	call(
+		method: BridgeMethod,
+		args: unknown[],
+		tab?: string,
+		signal?: AbortSignal,
+		callTimeout?: number,
+	): Promise<{ status: number; body: unknown }>;
 	close(): void;
 }
 
@@ -404,7 +410,13 @@ export function setupAgentBridge(
 
 	const summary = (tab: Tab) => ({ id: tab.id, url: tab.state.url, title: tab.state.title });
 
-	async function call(method: BridgeMethod, args: unknown[], selector?: string, signal?: AbortSignal) {
+	async function call(
+		method: BridgeMethod,
+		args: unknown[],
+		selector?: string,
+		signal?: AbortSignal,
+		callTimeout = timeout,
+	) {
 		if (MUTATING_METHODS.has(method) && !allowUpdate) {
 			return { status: 403, body: { ok: false, error: UPDATE_DISABLED(method) } };
 		}
@@ -439,9 +451,9 @@ export function setupAgentBridge(
 					id,
 					ok: false,
 					status: 504,
-					error: `Tab ${tab.id} (${tab.state.url}) didn't answer within ${timeout}ms. Is it paused in the debugger, frozen in the background, or still loading?`,
+					error: `Tab ${tab.id} (${tab.state.url}) didn't answer within ${callTimeout}ms. Is it paused in the debugger, frozen in the background, or still loading?`,
 				});
-			}, timeout);
+			}, callTimeout);
 			pending.set(id, { tab, resolve, timer });
 			// The caller hung up: stop waiting.
 			signal?.addEventListener(
@@ -514,7 +526,7 @@ export function setupAgentBridge(
 		readBody(req)
 			.then(
 				async raw => {
-					let body: { method?: unknown; args?: unknown; tab?: unknown } | null;
+					let body: { method?: unknown; args?: unknown; tab?: unknown; timeout?: unknown } | null;
 					try {
 						body = JSON.parse(raw);
 					} catch {
@@ -529,7 +541,12 @@ export function setupAgentBridge(
 					if (body.tab != null && typeof body.tab !== "string") {
 						return reply(400, { ok: false, error: "tab must be a string: a tab id or part of its URL." });
 					}
-					const out = await call(body.method, args, body.tab ?? undefined, abort.signal);
+					// Longer waits (afterEdit) ask for more time, up to 2 minutes.
+					const callTimeout =
+						typeof body.timeout === "number" && Number.isFinite(body.timeout)
+							? Math.min(Math.max(body.timeout, 1000), 130_000)
+							: undefined;
+					const out = await call(body.method, args, body.tab ?? undefined, abort.signal, callTimeout);
 					reply(out.status, out.body);
 				},
 				err => reply(413, { ok: false, error: err instanceof Error ? err.message : String(err) }),

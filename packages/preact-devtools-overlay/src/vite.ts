@@ -319,6 +319,14 @@ export function preactDevtoolsOverlay(
 				}
 			}
 
+			if (serve && agentApi) {
+				// HMR updates and Vite errors for the agent API.
+				lines.push(
+					`import { watchHmr } from ${JSON.stringify(toPosix(clientFile))};`,
+					`if (import.meta.hot) watchHmr(import.meta.hot);`,
+				);
+			}
+
 			if (bridgeEnabled()) {
 				// Only Vite-served modules get `import.meta.hot`, so the page side
 				// of the bridge is connected from here.

@@ -45,12 +45,16 @@ export const BRIDGE_METHODS = [
 	"getSignalGraph",
 	"getLeaks",
 	"getRemounts",
+	"getErrors",
+	"getProblems",
+	"afterEdit",
 	"update",
+	"interact",
 ] as const;
 export type BridgeMethod = (typeof BRIDGE_METHODS)[number];
 
 /** Methods that change the app's state. */
-export const MUTATING_METHODS: ReadonlySet<string> = new Set(["update"]);
+export const MUTATING_METHODS: ReadonlySet<string> = new Set(["update", "interact"]);
 
 export function isBridgeMethod(method: unknown): method is BridgeMethod {
 	return typeof method === "string" && (BRIDGE_METHODS as readonly string[]).includes(method);

@@ -4,7 +4,9 @@
  * console). See AGENTS.md for recipes.
  */
 import type { ComponentTree, TreeNode } from "./tree.js";
-import type { RenderLogEntry } from "./render-types.js";
+import type { Change, RenderLogEntry } from "./render-types.js";
+import type { ErrorEntry, HmrEvent } from "./errors.js";
+import { performInteraction, type Interaction } from "./interact.js";
 import type { RingBuffer } from "./ring-buffer.js";
 import type { SignalsStore, SignalUpdate } from "./signals.js";
 import type { Remount } from "./tree.js";
@@ -40,6 +42,31 @@ interface RendererLike {
 /** A component: its devtools id, a DOM element inside it, a component name or a CSS selector. */
 export type Target = number | Element | string | { id: number };
 export type Format = "json" | "text";
+/** `getRenders()` also takes "summary": one line per component. */
+export type RenderFormat = Format | "summary";
+
+export type ProblemKind =
+	| "error"
+	| "render-loop"
+	| "unstable-deps"
+	| "index-keys"
+	| "remount"
+	| "leak"
+	| "slow-render";
+
+export interface Problem {
+	kind: ProblemKind;
+	severity: "error" | "warning" | "info";
+	title: string;
+	detail?: string;
+	target?: { id: number | null; name: string };
+	/** How often it happened. */
+	count: number;
+	/** Cursor of the latest occurrence. */
+	seq: number;
+	/** Where to look next. */
+	next?: string;
+}
 
 export interface AgentApiDeps {
 	tree: ComponentTree;
@@ -56,9 +83,28 @@ export interface AgentApiDeps {
 	asyncTree: boolean;
 	/** Hook names by component and hook index, recorded by the render log. */
 	hookNames?: WeakMap<object, Map<number, string>>;
+	errors?: RingBuffer<ErrorEntry>;
+	hmr?: RingBuffer<HmrEvent>;
+	/** Resolves after the next HMR update or Vite error, `null` on timeout. */
+	waitForUpdate?(timeout: number): Promise<{ kind: "update" | "error"; files: string[] } | null>;
 }
 
 const HELP = `preact-devtools-overlay agent API (window.__PREACT_DEVTOOLS_OVERLAY__.api)
+
+Start here
+  getProblems({ since?, format? })        ranked problems: errors, render loops, effects re-running
+                                          on unstable dependencies, index keys, remounts, leaks,
+                                          slow renders. Each says what to look at next.
+  getErrors({ since?, last?, format? })   render/effect/event handler errors, uncaught errors and
+                                          rejections, console.error/warn, Vite errors, with the
+                                          component, owner path and source location
+  afterEdit({ timeout? })                 waits for the next HMR update (after you save a file),
+                                          then reports errors, renders and problems since
+  interact(action | actions[])            plays the user, then reports what it caused. Actions:
+                                          { action: "click", target }, { action: "type", target, text },
+                                          { action: "press", key, target? }, { action: "select",
+                                          target, value }, { action: "check", target, checked? };
+                                          target: CSS selector or "text=Save"
 
 Targets: a devtools id (number), a DOM element inside the component, a component
 name ("TodoItem", must start with an uppercase letter) or a CSS selector
@@ -75,11 +121,14 @@ Components
 
 Renders
   getRenders({ since?, last?, target?, format? })  every component render, with the reason and
-                                          changed values (props, state, hooks, signals)
+                                          changed values (props, state, hooks, signals), the effects
+                                          it ran and their changed deps, and what set the state.
+                                          Identical renders collapse into one line (×N).
+                                          format: "summary" gives one line per component
   whyDidRender(target, { last?, format? })  the last renders of one component
   getRemounts({ since?, last?, format? })  components unmounted and mounted again in one commit
                                           (unstable keys, component types created during render)
-  mark()                                  cursor for { since } in getRenders/getSignalUpdates
+  mark()                                  cursor for { since } in getRenders/getErrors/getProblems/...
   startRecording() / stopRecording({ format? })  renders + signal updates in between
 
 Signals (needs @preact/signals-debug, which the Vite plugin adds)
@@ -93,7 +142,8 @@ Signals (needs @preact/signals-debug, which the Vite plugin adds)
 Notes
   inspect() re-runs the component's hooks to read them (like the Components tab). Call it
   per component, not in a loop over the whole tree.
-  Renders are recorded from page load (last 500), signal updates too (last 2000).`;
+  Renders are recorded from page load (last 500), signal updates too (last 2000), errors
+  (last 200). Render lines show "— HMR update: file —" where an edit was applied.`;
 
 const MAX_RENDERS_DEFAULT = 50;
 /** @preact/signals' components for `{signal}` text bindings. */
@@ -259,8 +309,22 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return instanceIds.map.get(component) ?? null;
 	}
 
-	function renderToJson(seq: number, e: RenderLogEntry) {
+	function renderToJson(seq: number, e: RenderLogEntry, since?: number) {
 		const id = idForInstance(e.component?.deref());
+		// A collapsed entry counts renders from before `since` too: keep only
+		// the ones after it.
+		let repeat = e.repeat;
+		let firstCommit = e.firstCommit;
+		let firstTime = e.firstTime;
+		const occ = e.occurrences;
+		if (repeat && occ && since !== undefined && occ[0] < since) {
+			let i = 0;
+			while (i < occ.length && occ[i] < since) i += 3;
+			repeat = (occ.length - i) / 3;
+			firstCommit = occ[i + 1];
+			firstTime = occ[i + 2];
+			if (repeat <= 1) repeat = undefined;
+		}
 		return {
 			seq,
 			commit: e.commit,
@@ -274,8 +338,39 @@ export function createAgentApi(deps: AgentApiDeps) {
 			...(e.state ? { state: e.state } : {}),
 			...(e.props ? { props: e.props } : {}),
 			...(e.context ? { context: e.context } : {}),
+			...(e.effects ? { effects: e.effects } : {}),
+			...(e.cause
+				? {
+						cause: {
+							effect: e.cause.effect,
+							name: e.cause.name,
+							id: idForInstance(e.cause.component?.deref()),
+							self: e.cause.self,
+						},
+					}
+				: {}),
+			...(e.indexKey !== undefined ? { indexKey: e.indexKey } : {}),
 			durationMs: e.durationMs,
+			...(repeat
+				? {
+						repeat,
+						firstCommit,
+						firstTime: Math.round(firstTime ?? e.time),
+						...(e.valuesVary ? { valuesVary: true } : {}),
+					}
+				: {}),
 		};
+	}
+
+	function effectText(run: NonNullable<RenderLogEntry["effects"]>[number]): string {
+		const label = `${run.hook}[${run.index}]`;
+		if (run.deps === "none") return `${label} (no dependency array: runs after every render)`;
+		const deps = run.deps.flatMap(c => describeChange(c.key, c.prev, c.next, 2)).join(", ");
+		return `${label}${deps ? ` (deps changed: ${deps})` : ""}`;
+	}
+
+	function seconds(ms: number): string {
+		return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
 	}
 
 	function renderToText(r: ReturnType<typeof renderToJson>): string {
@@ -284,11 +379,60 @@ export function createAgentApi(deps: AgentApiDeps) {
 			.join(", ");
 		const reason = r.reason === "force" ? "force (forceUpdate?)" : r.reason;
 		const id = r.id === null ? "" : ` #${r.id}`;
-		return `[${r.seq}] commit ${r.commit}: ${r.name}${id} ${reason}${changes ? ` (${changes})` : ""} ${r.durationMs}ms`;
+		let line = `[${r.seq}] commit ${r.commit}: ${r.name}${id} ${reason}${changes ? ` (${changes})` : ""} ${r.durationMs}ms`;
+		if (r.repeat) {
+			line += ` ×${r.repeat} (commits ${r.firstCommit}–${r.commit} in ${seconds(r.time - (r.firstTime ?? r.time))}${r.valuesVary ? ", values vary" : ", identical"})`;
+		}
+		if (r.cause) {
+			line += r.cause.self
+				? ` ← set by its own ${r.cause.effect}`
+				: ` ← set by ${r.cause.effect} of ${r.cause.name}${r.cause.id !== null ? ` #${r.cause.id}` : ""}`;
+		}
+		if (r.effects?.length) line += `; ran ${r.effects.map(effectText).join(", ")}`;
+		if (r.indexKey !== undefined) {
+			line += `; index key ${JSON.stringify(r.indexKey)}: kept its state while its props changed`;
+		}
+		return line;
+	}
+
+	function hmrText(seq: number, e: HmrEvent): string {
+		return e.kind === "full-reload"
+			? `— [${seq}] full reload${e.files.length ? `: ${e.files.join(", ")}` : ""} —`
+			: `— [${seq}] HMR update: ${e.files.join(", ") || "(unknown file)"} —`;
+	}
+
+	function rendersSummary(rows: Array<ReturnType<typeof renderToJson>>): string {
+		const groups = new Map<
+			string,
+			{ name: string; id: number | null; count: number; reasons: Map<string, number>; maxMs: number; causes: Set<string>; first: number; last: number }
+		>();
+		for (const r of rows) {
+			const key = r.id !== null ? `#${r.id}` : r.name;
+			let g = groups.get(key);
+			if (!g) {
+				g = { name: r.name, id: r.id, count: 0, reasons: new Map(), maxMs: 0, causes: new Set(), first: r.seq, last: r.seq };
+				groups.set(key, g);
+			}
+			const n = r.repeat ?? 1;
+			g.count += n;
+			for (const reason of r.reasons ?? [r.reason]) g.reasons.set(reason, (g.reasons.get(reason) ?? 0) + n);
+			g.maxMs = Math.max(g.maxMs, r.durationMs);
+			if (r.cause) g.causes.add(r.cause.self ? `its own ${r.cause.effect}` : `${r.cause.effect} of ${r.cause.name}`);
+			g.last = r.seq;
+		}
+		const total = [...groups.values()].reduce((n, g) => n + g.count, 0);
+		const lines = [...groups.values()]
+			.sort((a, b) => b.count - a.count)
+			.map(g => {
+				const reasons = [...g.reasons].map(([k, v]) => `${k} ${v}`).join(", ");
+				const causes = g.causes.size ? `; state set by ${[...g.causes].join(", ")}` : "";
+				return `${g.name}${g.id !== null ? ` #${g.id}` : ""}: ${g.count} render${g.count === 1 ? "" : "s"} (${reasons})${causes}, max ${g.maxMs}ms`;
+			});
+		return `${total} renders of ${groups.size} components:\n${lines.join("\n")}`;
 	}
 
 	function getRenders(
-		opts: { since?: number; last?: number; target?: Target; format?: Format } = {},
+		opts: { since?: number; last?: number; target?: Target; format?: RenderFormat } = {},
 	) {
 		let ids: Set<number> | null = null;
 		let name: string | null = null;
@@ -301,14 +445,403 @@ export function createAgentApi(deps: AgentApiDeps) {
 			}
 		}
 		const last = opts.last ?? (opts.since === undefined ? MAX_RENDERS_DEFAULT : undefined);
-		let rows = renders.read({ since: opts.since }).map(({ seq, value }) => renderToJson(seq, value));
+		let rows = renders.read({ since: opts.since }).map(({ seq, value }) => renderToJson(seq, value, opts.since));
 		if (name !== null) rows = rows.filter(r => r.name === name);
 		if (ids !== null) rows = rows.filter(r => r.id !== null && ids!.has(r.id));
 		if (last !== undefined && rows.length > last) rows = rows.slice(rows.length - last);
+		if (opts.format === "summary") {
+			return rows.length ? rendersSummary(rows) : "(no renders recorded)";
+		}
 		if (opts.format === "text") {
-			return rows.length ? rows.map(renderToText).join("\n") : "(no renders recorded)";
+			if (!rows.length) return "(no renders recorded)";
+			// HMR markers between the renders shown.
+			const from = opts.since ?? rows[0].seq;
+			const markers = (deps.hmr?.read({ since: from }) ?? []).map(({ seq, value }) => ({
+				seq,
+				text: hmrText(seq, value),
+			}));
+			const lines = rows.map(r => ({ seq: r.seq, text: renderToText(r) }));
+			return [...lines, ...markers]
+				.sort((a, b) => a.seq - b.seq)
+				.map(l => l.text)
+				.join("\n");
 		}
 		return rows;
+	}
+
+	function describeElement(el: Element | undefined | null): string | null {
+		if (!el) return null;
+		let out = `<${el.localName}`;
+		for (const attr of ["id", "data-testid", "name", "type", "aria-label"]) {
+			const v = el.getAttribute(attr);
+			if (v) out += ` ${attr}="${v.length > 30 ? `${v.slice(0, 30)}…` : v}"`;
+		}
+		const cls = el.getAttribute("class");
+		if (cls && !el.id) out += ` class="${cls.length > 30 ? `${cls.slice(0, 30)}…` : cls}"`;
+		return `${out}>`;
+	}
+
+	function errorToJson(seq: number, e: ErrorEntry) {
+		let id = idForInstance(e.component?.deref());
+		let name = e.name ?? null;
+		const element = e.element?.deref();
+		if (element && element.isConnected) {
+			const elId = idForElement(element);
+			if (elId !== -1) {
+				id = elId;
+				name = tree.get(elId)?.name ?? name;
+			}
+		}
+		const path = id !== null && tree.get(id) ? tree.path(id).join(" > ") : (e.path ?? null);
+		return {
+			seq,
+			time: Math.round(e.time),
+			kind: e.kind,
+			message: e.message,
+			...(name ? { component: { id, name, path } } : {}),
+			...(e.event ? { event: e.event, element: describeElement(element) } : {}),
+			...(e.source ? { source: e.source } : {}),
+			...(e.stack ? { stack: e.stack } : {}),
+			...(e.frame ? { frame: e.frame } : {}),
+			...(e.count ? { count: e.count, firstTime: Math.round(e.firstTime ?? e.time) } : {}),
+		};
+	}
+
+	const ERROR_LABEL: Record<ErrorEntry["kind"], string> = {
+		render: "Render error",
+		effect: "Effect/lifecycle error",
+		"event-handler": "Event handler error",
+		uncaught: "Uncaught error",
+		"unhandled-rejection": "Unhandled promise rejection",
+		"console.error": "console.error",
+		"console.warn": "console.warn",
+		vite: "Vite error",
+	};
+
+	function errorText(r: ReturnType<typeof errorToJson>): string {
+		let where = "";
+		if (r.event) where += ` in "${r.event}" handler${r.element ? ` on ${r.element}` : ""}`;
+		if (r.component) {
+			where += ` in ${r.component.name}${r.component.id !== null ? ` #${r.component.id}` : ""}`;
+			if (r.component.path && r.component.path !== r.component.name) where += ` (${r.component.path})`;
+		}
+		const count = r.count ? ` ×${r.count}` : "";
+		const lines = [`[${r.seq}] ${ERROR_LABEL[r.kind]}${where}${count}: ${r.message}`];
+		if (r.source) lines.push(`    at ${r.source}`);
+		if (r.frame) lines.push(...r.frame.split("\n").slice(0, 8).map(l => `    | ${l}`));
+		if (r.stack) {
+			const frames = r.stack.split("\n").filter(f => !r.source || !f.includes(r.source)).slice(0, 3);
+			lines.push(...frames.map(f => `    ${f}`));
+		}
+		return lines.join("\n");
+	}
+
+	function getErrors(opts: { since?: number; last?: number; format?: Format } = {}) {
+		const last = opts.last ?? (opts.since === undefined ? 50 : undefined);
+		let rows = (deps.errors?.read({ since: opts.since }) ?? []).map(({ seq, value }) => errorToJson(seq, value));
+		if (last !== undefined && rows.length > last) rows = rows.slice(rows.length - last);
+		if (opts.format === "text") {
+			if (!deps.errors) return "(error capture is off)";
+			return rows.length ? rows.map(errorText).join("\n") : "(no errors or warnings recorded)";
+		}
+		return rows;
+	}
+
+	/** Same content before and after: a new object/array/function each time. */
+	function sameValue(c: Change): boolean {
+		try {
+			return JSON.stringify(c.prev) === JSON.stringify(c.next) && c.prev !== null && typeof c.prev === "object";
+		} catch {
+			return false;
+		}
+	}
+
+	function unstableDeps(r: ReturnType<typeof renderToJson>): Array<{ effect: string; deps: string[] }> {
+		const out: Array<{ effect: string; deps: string[] }> = [];
+		for (const run of r.effects ?? []) {
+			const label = `${run.hook}[${run.index}]`;
+			if (run.deps === "none") continue;
+			const same = run.deps.filter(sameValue).map(c => c.key);
+			if (same.length) out.push({ effect: label, deps: same });
+		}
+		return out;
+	}
+
+	function getProblems(opts: { since?: number; format?: Format } = {}) {
+		const problems: Problem[] = [];
+		const since = opts.since;
+		const now = performance.now();
+		const target = (id: number | null, name: string) => ({ id, name });
+
+		// Errors, grouped by kind and message.
+		const errorGroups = new Map<string, { row: ReturnType<typeof errorToJson>; count: number }>();
+		for (const row of getErrors({ since, last: 1000 }) as Array<ReturnType<typeof errorToJson>>) {
+			const key = `${row.kind}|${row.message}|${row.component?.name ?? ""}`;
+			const g = errorGroups.get(key);
+			if (g) {
+				g.count += row.count ?? 1;
+				g.row = row;
+			} else {
+				errorGroups.set(key, { row, count: row.count ?? 1 });
+			}
+		}
+		for (const { row, count } of errorGroups.values()) {
+			const severity =
+				row.kind === "console.warn" ? "info" : row.kind === "console.error" ? "warning" : "error";
+			problems.push({
+				kind: "error",
+				severity,
+				title: errorText({ ...row, count: count > 1 ? count : undefined, stack: undefined, frame: undefined }).replace(/^\[\d+\] /, ""),
+				...(row.stack || row.frame ? { detail: [row.frame, row.stack].filter(Boolean).join("\n") } : {}),
+				...(row.component ? { target: target(row.component.id, row.component.name) } : {}),
+				count,
+				seq: row.seq,
+				next: "get_errors for the stack" + (row.component ? `, inspect ${row.component.name}` : ""),
+			});
+		}
+
+		const rows = (renders.read({ since }) ?? []).map(({ seq, value }) => renderToJson(seq, value, since));
+
+		// Render loops: one entry collapsing many quick renders.
+		const looping = new Set<string>();
+		for (const r of rows) {
+			if (!r.repeat || r.repeat < 10) continue;
+			const span = r.time - (r.firstTime ?? r.time);
+			const rate = span > 0 ? (r.repeat / span) * 1000 : Infinity;
+			if (rate < 10) continue;
+			const who = `${r.name}${r.id !== null ? ` #${r.id}` : ""}`;
+			looping.add(r.id !== null ? `#${r.id}` : r.name);
+			const ongoing = now - r.time < 1000;
+			const parts: string[] = [];
+			const changes = [...(r.hooks ?? []), ...(r.state ?? []), ...(r.props ?? []), ...(r.signals ?? []), ...(r.context ?? [])]
+				.flatMap(c => describeChange(c.key, c.prev, c.next, 2));
+			if (changes.length) parts.push(`Each render: ${r.reason} changed (${changes.join(", ")}).`);
+			if (r.cause) {
+				const run = r.cause.self ? r.effects?.find(e => `${e.hook}[${e.index}]` === r.cause!.effect) : undefined;
+				const by = r.cause.self ? `its own ${r.cause.effect}` : `${r.cause.effect} of ${r.cause.name}`;
+				let why = "";
+				if (run) {
+					if (run.deps === "none") why = ", which has no dependency array so it runs after every render";
+					else {
+						const same = run.deps.filter(sameValue).map(c => c.key);
+						const all = run.deps.map(c => c.key);
+						why = same.length
+							? `, which re-runs every render because ${same.join(", ")} ${same.length === 1 ? "is a new object/array/function" : "are new objects"} each render (same value)`
+							: all.length
+								? `, which re-runs because ${all.join(", ")} changed`
+								: "";
+					}
+				}
+				parts.push(`The state is set by ${by}${why}. Setting it renders ${r.name} again, which runs the effect again.`);
+				if (run?.source) parts.push(`Effect: ${run.source}`);
+			}
+			problems.push({
+				kind: "render-loop",
+				severity: "error",
+				title: `Render loop: ${who} rendered ${r.repeat}× in ${seconds(span)} (${Number.isFinite(rate) ? `${Math.round(rate)}/s` : "same frame"})${ongoing ? ", still rendering" : ""}`,
+				...(parts.length ? { detail: parts.join(" ") } : {}),
+				target: target(r.id, r.name),
+				count: r.repeat,
+				seq: r.seq,
+				next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}`,
+			});
+		}
+
+		// Effects that re-run because a dependency is a new object each render.
+		const unstable = new Map<string, { r: ReturnType<typeof renderToJson>; effect: string; deps: string[]; count: number }>();
+		for (const r of rows) {
+			if (looping.has(r.id !== null ? `#${r.id}` : r.name)) continue;
+			for (const u of unstableDeps(r)) {
+				const key = `${r.name}|${u.effect}`;
+				const g = unstable.get(key);
+				if (g) (g.count += r.repeat ?? 1), (g.r = r);
+				else unstable.set(key, { r, ...u, count: r.repeat ?? 1 });
+			}
+		}
+		for (const { r, effect, deps: names, count } of unstable.values()) {
+			const run = r.effects?.find(e => `${e.hook}[${e.index}]` === effect);
+			problems.push({
+				kind: "unstable-deps",
+				severity: "warning",
+				title: `${effect} in ${r.name}${r.id !== null ? ` #${r.id}` : ""} re-ran ${count}× because ${names.join(", ")} ${names.length === 1 ? "is a new object/array/function" : "are new objects"} on every render (same value)`,
+				detail: `Memoize ${names.length === 1 ? "it" : "them"} (useMemo/useCallback), move ${names.length === 1 ? "it" : "them"} outside the component, or depend on primitive fields instead.${run?.source ? ` Effect: ${run.source}` : ""}`,
+				target: target(r.id, r.name),
+				count,
+				seq: r.seq,
+				next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}`,
+			});
+		}
+
+		// Index keys on a list whose length changed.
+		const indexKeys = new Map<string, { r: ReturnType<typeof renderToJson>; count: number; keys: Set<string> }>();
+		for (const r of rows) {
+			if (r.indexKey === undefined) continue;
+			const g = indexKeys.get(r.name);
+			if (g) (g.count++, g.keys.add(String(r.indexKey)), (g.r = r));
+			else indexKeys.set(r.name, { r, count: 1, keys: new Set([String(r.indexKey)]) });
+		}
+		for (const { r, count, keys } of indexKeys.values()) {
+			const props = (r.props ?? []).flatMap(c => describeChange(c.key, c.prev, c.next, 2)).join(", ");
+			problems.push({
+				kind: "index-keys",
+				severity: "warning",
+				title: `${r.name} is keyed by its index (key ${[...keys].slice(0, 5).map(k => JSON.stringify(k)).join(", ")}) and keeps its local state when the list changes`,
+				detail: `After the list changed length, ${r.name}${r.id !== null ? ` #${r.id}` : ""} kept its state while its props changed (${props}). State follows the position, not the item: key the list by a stable id.`,
+				target: target(r.id, r.name),
+				count,
+				seq: r.seq,
+				next: `inspect ${r.id !== null ? `#${r.id}` : r.name}`,
+			});
+		}
+
+		// Remounts.
+		const remountGroups = new Map<string, { row: any; count: number }>();
+		for (const row of getRemounts({ since, last: 1000 }) as any[]) {
+			const g = remountGroups.get(row.name);
+			if (g) (g.count++, (g.row = row));
+			else remountGroups.set(row.name, { row, count: 1 });
+		}
+		for (const { row, count } of remountGroups.values()) {
+			const why =
+				row.prevKey !== row.key
+					? `its key changed (${JSON.stringify(row.prevKey)} → ${JSON.stringify(row.key)})`
+					: "its key stayed the same: is the component type (or a parent's) created during render?";
+			problems.push({
+				kind: "remount",
+				severity: "warning",
+				title: `${row.name} was unmounted and mounted again ${count}× (state lost each time)`,
+				detail: `${row.path}: ${why}`,
+				target: target(row.id, row.name),
+				count,
+				seq: row.seq,
+				next: "get_remounts",
+			});
+		}
+
+		// Leaks (current state, not tied to a cursor).
+		if (deps.registry?.installed) {
+			for (const leak of getLeaks() as any[]) {
+				problems.push({
+					kind: "leak",
+					severity: "warning",
+					title:
+						leak.problem === "outlived-component"
+							? `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} still running after it unmounted`
+							: `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created on re-renders`,
+					...(leak.names.length ? { detail: `Names: ${leak.names.join(", ")}` } : {}),
+					target: target(leak.owner.id, leak.owner.name),
+					count: leak.count,
+					seq: 0,
+					next: "get_leaks",
+				});
+			}
+		}
+
+		// Slow renders (top 3).
+		const slow = rows
+			.filter(r => r.durationMs >= 16 && !looping.has(r.id !== null ? `#${r.id}` : r.name))
+			.sort((a, b) => b.durationMs - a.durationMs)
+			.slice(0, 3);
+		for (const r of slow) {
+			problems.push({
+				kind: "slow-render",
+				severity: "info",
+				title: `Slow render: ${r.name}${r.id !== null ? ` #${r.id}` : ""} took ${r.durationMs}ms (${r.reason}, commit ${r.commit}), including its children`,
+				target: target(r.id, r.name),
+				count: r.repeat ?? 1,
+				seq: r.seq,
+				next: `get_renders since=${r.seq}`,
+			});
+		}
+
+		const rank = { error: 0, warning: 1, info: 2 } as const;
+		problems.sort((a, b) => rank[a.severity] - rank[b.severity] || b.seq - a.seq);
+
+		if (opts.format === "text") {
+			if (!problems.length) {
+				const n = rows.reduce((sum, r) => sum + (r.repeat ?? 1), 0);
+				return `No problems found (${n} renders${since !== undefined ? ` since ${since}` : ""}, no errors).`;
+			}
+			return (
+				`${problems.length} problem${problems.length === 1 ? "" : "s"}, most severe first:\n` +
+				problems
+					.map((p, i) => {
+						const lines = [`${i + 1}. [${p.severity}] ${p.title}`];
+						if (p.detail) lines.push(...p.detail.split("\n").map(l => `   ${l}`));
+						if (p.next) lines.push(`   next: ${p.next}`);
+						return lines.join("\n");
+					})
+					.join("\n")
+			);
+		}
+		return problems;
+	}
+
+	async function afterEdit(opts: { timeout?: number; settle?: number; format?: Format } = {}) {
+		const timeout = Math.min(Math.max(opts.timeout ?? 30_000, 0), 120_000);
+		const settleMs = opts.settle ?? 300;
+		const since = deps.currentSeq() + 1;
+		if (!deps.waitForUpdate) throw new Error("afterEdit() needs the Vite plugin (HMR events)");
+		const update = await deps.waitForUpdate(timeout);
+		await settle(settleMs);
+		const head = !update
+			? `No HMR update within ${seconds(timeout)}. (Was the file saved, and is it imported by this page? An edit that needs a full reload restarts the page: call get_problems once it is back.)`
+			: update.kind === "error"
+				? `Vite error after the edit${update.files.length ? ` (${update.files.join(", ")})` : ""}.`
+				: `HMR update applied: ${update.files.join(", ") || "(unknown file)"}.`;
+		return report(since, head, opts.format, { update });
+	}
+
+	/** Waits until no new renders happened for `ms` (at most 3s). */
+	async function settle(ms: number) {
+		const started = performance.now();
+		let lastSeq = renders.lastSeq;
+		while (performance.now() - started < 3000) {
+			await new Promise(r => setTimeout(r, ms));
+			if (renders.lastSeq === lastSeq) break;
+			lastSeq = renders.lastSeq;
+		}
+	}
+
+	/** What happened since a cursor: errors, renders (summary), problems. */
+	function report(since: number, head: string, format: Format | undefined, extra: Record<string, unknown> = {}) {
+		if (format !== "text") {
+			return {
+				...extra,
+				since,
+				errors: getErrors({ since }) as unknown[],
+				problems: getProblems({ since }) as Problem[],
+				renders: getRenders({ since, format: "summary" }) as string,
+			};
+		}
+		const errors = getErrors({ since, format: "text" }) as string;
+		const problems = getProblems({ since, format: "text" }) as string;
+		return [
+			head,
+			`\nErrors since (cursor ${since}):\n${errors}`,
+			`\nRenders since:\n${getRenders({ since, format: "summary" })}`,
+			`\nProblems since:\n${problems}`,
+		].join("\n");
+	}
+
+	/**
+	 * Clicks, types, presses a key, selects or checks, like a user would,
+	 * then reports what that caused. Accepts one interaction or a list.
+	 */
+	async function interact(
+		interactions: Interaction | Interaction[],
+		opts: { settle?: number; format?: Format } = {},
+	) {
+		const list = Array.isArray(interactions) ? interactions : [interactions];
+		const since = deps.currentSeq() + 1;
+		const done: string[] = [];
+		for (const i of list) {
+			done.push(performInteraction(i));
+			// Let each step render before the next (debounced renders, effects).
+			await new Promise(r => setTimeout(r, 30));
+		}
+		await settle(opts.settle ?? 200);
+		return report(since, `${done.join(". ")}.`, opts.format, { done });
 	}
 
 	function signalUpdateToJson(seq: number, u: SignalUpdate) {
@@ -900,8 +1433,12 @@ export function createAgentApi(deps: AgentApiDeps) {
 		inspect,
 		update,
 		getRenders,
+		getErrors,
+		getProblems,
+		afterEdit,
+		interact,
 
-		whyDidRender(target: Target, opts: { last?: number; format?: Format } = {}) {
+		whyDidRender(target: Target, opts: { last?: number; format?: RenderFormat } = {}) {
 			return getRenders({ target, last: opts.last ?? 5, format: opts.format });
 		},
 
@@ -942,6 +1479,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 				renders: { buffered: renders.size, dropped: renders.dropped },
 				signalUpdates: { buffered: signals.updates.size, dropped: signals.updates.dropped },
 				signalTracking: !!deps.registry?.installed,
+				errors: { buffered: deps.errors?.size ?? 0, dropped: deps.errors?.dropped ?? 0 },
+				hmr: !!deps.waitForUpdate,
 			};
 		},
 	};

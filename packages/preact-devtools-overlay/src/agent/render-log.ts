@@ -12,11 +12,11 @@ import type { Options } from "preact";
 import type { PreactBindings } from "../../vendor/preact-devtools/src/adapter/shared/bindings";
 import type { RendererConfig } from "../../vendor/preact-devtools/src/adapter/shared/renderer";
 import { signalName, toAgentValue, type ValueLimits } from "./values.js";
-import type { Change, RenderLogEntry, RenderReason } from "./render-types.js";
+import type { Change, EffectRun, RenderCause, RenderLogEntry, RenderReason } from "./render-types.js";
 import type { RenderContext } from "./registry.js";
 import { consumedContexts } from "./contexts.js";
 
-export type { Change, RenderLogEntry, RenderReason };
+export type { Change, EffectRun, RenderCause, RenderLogEntry, RenderReason };
 
 interface Snapshot {
 	props: Record<string, unknown>;
@@ -24,6 +24,8 @@ interface Snapshot {
 	hooks: Map<number, unknown>;
 	signals: Map<object, { version: number; value: unknown }>;
 	contexts: Map<object, { name: string; value: unknown }>;
+	/** Number of siblings (the parent's children), for index key checks. */
+	siblings: number;
 }
 
 export interface RenderObserver {
@@ -33,6 +35,13 @@ export interface RenderObserver {
 	onUnmount?(component: object): void;
 	/** Filled with hook names (by component, then hook index). */
 	hookNames?: WeakMap<object, Map<number, string>>;
+	/** A component threw while rendering, or in an effect/lifecycle method. */
+	onError?(
+		error: unknown,
+		info: { phase: "render" | "effect"; name: string | null; component: object | null; path: string },
+	): void;
+	/** Preact is about to call an event handler (`options.event`). */
+	onEvent?(event: Event): void;
 }
 
 const CHANGE_LIMITS: ValueLimits = { depth: 2, breadth: 10, string: 120 };
@@ -100,29 +109,36 @@ export interface RenderInstrumentation {
  * Hooks into `options` of one Preact copy. Must be called after the
  * devtools adapter installed its own hooks (`hook.attachPreact`).
  */
-const SUSPENDING = Symbol("preact-devtools-overlay:suspending");
+const WRAPPED = Symbol("preact-devtools-overlay:effect");
+const DEPS_NAMES = Symbol.for("preact-devtools-overlay.deps");
 
-/**
- * Wraps pending `useEffect` callbacks (hook state `_value`, mangled `__`) so
- * nothing they create is attributed to the component rendering meanwhile.
- */
-function suspendDuring(pendingEffects: unknown, rendering: RenderContext) {
-	if (!Array.isArray(pendingEffects)) return;
-	for (const state of pendingEffects) {
-		const fn = state?.__;
-		if (typeof fn !== "function" || fn[SUSPENDING]) continue;
-		const wrapped = function (this: unknown, ...args: unknown[]) {
-			rendering.suspended++;
-			try {
-				return fn.apply(this, args);
-			} finally {
-				rendering.suspended--;
-			}
-		};
-		(wrapped as any)[SUSPENDING] = true;
-		Object.defineProperty(wrapped, "name", { value: fn.name });
-		state.__ = wrapped;
+/** The effect running right now, while it may set state. */
+interface RunningEffect {
+	label: string;
+	name: string;
+	component: object;
+}
+
+/** Names of an effect's dependencies, from the Vite plugin's `__pdoDeps()`. */
+function depNames(deps: unknown): string[] | undefined {
+	const names = deps && typeof deps === "object" ? (deps as any)[DEPS_NAMES] : undefined;
+	return Array.isArray(names) ? names : undefined;
+}
+
+/** Start of a function's source, whitespace collapsed. */
+function sourceOf(fn: unknown, max = 80): string | undefined {
+	if (typeof fn !== "function") return undefined;
+	try {
+		const src = Function.prototype.toString.call(fn).replace(/\s+/g, " ").trim();
+		return src.length > max ? `${src.slice(0, max)}…` : src;
+	} catch {
+		return undefined;
 	}
+}
+
+/** Preact's hooks state of a component (`__hooks`, mangled `__H`). */
+function hooksOf(c: any): any {
+	return c.__hooks ?? c.__H;
 }
 
 export function instrumentRenders(
@@ -147,8 +163,17 @@ export function instrumentRenders(
 	const prevCatchError = o.__e;
 	const prevHook = o.__h;
 	const prevHookName = o.__a;
+	const prevEvent = (options as any).event;
 
 	const snapshots = new WeakMap<object, Snapshot>();
+	// Effect dependencies (hook state `_args`, mangled `__H`) as of the last
+	// commit, by component then hook index. Read before the render replaces
+	// them.
+	const effectArgs = new WeakMap<object, unknown[]>();
+	// Which effect set state on which component, until that component renders.
+	const causes = new WeakMap<object, RunningEffect>();
+	let runningEffect: RunningEffect | null = null;
+	let restoreSetState: (() => void) | null = null;
 	// Weak: a render that throws never reaches `diffed`, and its component
 	// may never be unmounted either.
 	const renderStart = new WeakMap<object, number>();
@@ -167,6 +192,52 @@ export function instrumentRenders(
 	// did (`__a` is set), leave hook names out rather than wrap it.
 	const trackHookNames = typeof prevHookName !== "function";
 	let active = true;
+
+	/**
+	 * Wraps an effect callback (hook state `_value`, mangled `__`): nothing it
+	 * creates is attributed to the component rendering meanwhile, and state it
+	 * sets is attributed to it.
+	 */
+	const wrapEffect = (state: any, info: RunningEffect | null) => {
+		const fn = state?.__;
+		if (typeof fn !== "function" || fn[WRAPPED]) return;
+		const wrapped = function (this: unknown, ...args: unknown[]) {
+			if (rendering) rendering.suspended++;
+			const outer = runningEffect;
+			runningEffect = active ? info : null;
+			try {
+				return fn.apply(this, args);
+			} finally {
+				runningEffect = outer;
+				if (rendering) rendering.suspended--;
+			}
+		};
+		(wrapped as any)[WRAPPED] = fn;
+		Object.defineProperty(wrapped, "name", { value: fn.name });
+		state.__ = wrapped;
+	};
+
+	/**
+	 * Notes which effect set state: hook setters call `component.setState()`,
+	 * which function components inherit from `Component.prototype`.
+	 */
+	const watchSetState = (c: any) => {
+		if (restoreSetState) return;
+		let proto = Object.getPrototypeOf(c);
+		while (proto && !Object.prototype.hasOwnProperty.call(proto, "setState")) {
+			proto = Object.getPrototypeOf(proto);
+		}
+		const original = proto?.setState;
+		if (typeof original !== "function") return;
+		const setState = function (this: object, ...args: unknown[]) {
+			if (runningEffect) causes.set(this, runningEffect);
+			return original.apply(this, args);
+		};
+		proto.setState = setState;
+		restoreSetState = () => {
+			if (proto.setState === setState) proto.setState = original;
+		};
+	};
 
 	const hook = (c: any, index: number, type: number) => {
 		if (active) {
@@ -220,6 +291,13 @@ export function instrumentRenders(
 			if (c) {
 				// Named again as its hooks run (an edit may have moved them).
 				if (trackHookNames) hookNames.get(c)?.clear();
+				const list = hooksOf(c)?.__;
+				if (Array.isArray(list) && list.length) {
+					effectArgs.set(
+						c,
+						list.map((state: any) => state?.__H),
+					);
+				}
 				renderStart.set(c, performance.now());
 				if (rendering) {
 					const firstRender = !snapshots.has(c);
@@ -241,7 +319,10 @@ export function instrumentRenders(
 					// preact/hooks runs the effects still pending from the last
 					// render in its render hook, before or after this one. What
 					// they create isn't the render's doing.
-					suspendDuring((c.__hooks ?? c.__H)?.__h, rendering);
+					const pendingEffects = hooksOf(c)?.__h;
+					if (Array.isArray(pendingEffects)) {
+						for (const state of pendingEffects) wrapEffect(state, null);
+					}
 					rendering.component = c;
 					rendering.name = name;
 					if (prevRender) prevRender(vnode, parent);
@@ -275,6 +356,87 @@ export function instrumentRenders(
 		}
 	};
 
+	const siblingCount = (vnode: any): number => {
+		try {
+			const parent = bindings.getVNodeParent(vnode);
+			const children = parent ? bindings.getActualChildren(parent) : null;
+			if (!children) return 0;
+			let n = 0;
+			for (const child of children) if (child != null) n++;
+			return n;
+		} catch {
+			return 0;
+		}
+	};
+
+	const isIndexKey = (vnode: any): boolean => {
+		const key = vnode.key;
+		if (key == null || !/^\d+$/.test(String(key))) return false;
+		let index: number = typeof vnode.__i === "number" ? vnode.__i : -1;
+		if (index < 0) {
+			try {
+				const parent = bindings.getVNodeParent(vnode);
+				index = parent ? bindings.getActualChildren(parent).indexOf(vnode) : -1;
+			} catch {
+				// ignore
+			}
+		}
+		return index >= 0 && String(index) === String(key);
+	};
+
+	/**
+	 * Effects this render scheduled: preact/hooks queues `useEffect`s in the
+	 * hooks' `_pendingEffects` (`__h`) and `useLayoutEffect`s in the
+	 * component's `_renderCallbacks` (`__h`). Wraps their callbacks to see what
+	 * state they set; describes them only for re-renders.
+	 */
+	const scheduledEffects = (c: any, name: string, rerender: boolean): EffectRun[] => {
+		const out: EffectRun[] = [];
+		const hooks = hooksOf(c);
+		const list = hooks?.__;
+		const before = effectArgs.get(c);
+		effectArgs.delete(c);
+		if (!Array.isArray(list)) return out;
+		const passive: unknown[] = Array.isArray(hooks.__h) ? hooks.__h : [];
+		const layout: unknown[] = Array.isArray(c.__h) ? c.__h : [];
+		if (!passive.length && !layout.length) return out;
+		for (let index = 0; index < list.length; index++) {
+			const state = list[index];
+			if (!state || typeof state !== "object") continue;
+			const hook = passive.includes(state)
+				? "useEffect"
+				: layout.includes(state)
+					? "useLayoutEffect"
+					: null;
+			if (!hook) continue;
+			const label = `${hook}[${index}]`;
+			wrapEffect(state, { label, name, component: c });
+			if (!rerender) continue;
+			// Moved from `_pendingArgs` (`u`) to `_args` (`__H`) in `diffed`,
+			// before or after this hook.
+			const args = state.u ?? state.__H;
+			const prevArgs = before?.[index];
+			let deps: EffectRun["deps"];
+			if (!Array.isArray(args)) {
+				deps = "none";
+			} else {
+				const names = depNames(args);
+				deps = [];
+				const prevList = Array.isArray(prevArgs) ? prevArgs : [];
+				for (let j = 0; j < Math.max(args.length, prevList.length); j++) {
+					if (!Object.is(prevList[j], args[j])) {
+						deps.push(change(names?.[j] ?? `dep[${j}]`, prevList[j], args[j]));
+					}
+				}
+			}
+			const run: EffectRun = { hook, index, deps };
+			const source = sourceOf(state.__?.[WRAPPED] ?? state.__);
+			if (source) run.source = source;
+			out.push(run);
+		}
+		return out;
+	};
+
 	const record = (vnode: any, c: any, start: number) => {
 		const hooks = new Map<number, unknown>();
 		const list = bindings.getStatefulHooks(vnode);
@@ -295,25 +457,41 @@ export function instrumentRenders(
 			hooks,
 			signals: trackedSignals(c),
 			contexts: consumedContexts(c, list),
+			siblings: siblingCount(vnode),
 		};
 		const prev = snapshots.get(c);
 		snapshots.set(c, next);
+		const name = bindings.getDisplayName(vnode, config);
+		watchSetState(c);
+		const effects = scheduledEffects(c, name, !!prev);
 
 		const entry: RenderLogEntry = {
 			commit: 0,
 			time: start,
-			name: bindings.getDisplayName(vnode, config),
+			name,
 			reason: "mount",
 			reasons: [],
 			durationMs: Math.round((performance.now() - start) * 1000) / 1000,
 			component: hasWeakRef ? new WeakRef(c) : null,
 		};
 
+		const cause = causes.get(c);
+		if (cause) {
+			causes.delete(c);
+			entry.cause = {
+				effect: cause.label,
+				name: cause.name,
+				component: hasWeakRef ? new WeakRef(cause.component) : null,
+				self: cause.component === c,
+			};
+		}
+
 		if (!prev) {
 			entry.reasons.push("mount");
 			pending.push(entry);
 			return;
 		}
+		if (effects.length) entry.effects = effects;
 
 		const signals: Change[] = [];
 		for (const [signal, before] of prev.signals) {
@@ -351,6 +529,16 @@ export function instrumentRenders(
 		if (stateChanges.length) (entry.state = stateChanges), entry.reasons.push("state");
 		if (propChanges.length) (entry.props = propChanges), entry.reasons.push("props");
 		if (contextChanges.length) (entry.context = contextChanges), entry.reasons.push("context");
+		// An index key: state stays with the position, not the item. Worth
+		// reporting once the list changed length and props moved around.
+		if (
+			propChanges.length &&
+			(hooks.size > 0 || state) &&
+			next.siblings !== prev.siblings &&
+			isIndexKey(vnode)
+		) {
+			entry.indexKey = vnode.key;
+		}
 		if (entry.reasons.length === 0) {
 			// Same values: either the parent re-rendered and passed equal props,
 			// or the component was force-updated (forceUpdate, or a context we
@@ -380,10 +568,55 @@ export function instrumentRenders(
 		if (prevCommit) prevCommit(vnode, queue);
 	};
 
+	const ownerPath = (vnode: any): string => {
+		const names: string[] = [];
+		try {
+			for (let v = vnode; v != null && names.length < 30; v = bindings.getVNodeParent(v)) {
+				if (typeof v.type === "function" && v.type !== config.Fragment) {
+					names.push(bindings.getDisplayName(v, config));
+				}
+			}
+		} catch {
+			// ignore
+		}
+		return names.reverse().join(" > ");
+	};
+
 	const catchError = (error: any, vnode: any, oldVNode: any, errorInfo: any) => {
+		if (active && observer.onError && vnode) {
+			try {
+				// Preact calls this with the component's vnode for render and
+				// effect errors. A render that threw never reached `diffed`.
+				let c: any = null;
+				for (let v = vnode; v != null; v = bindings.getVNodeParent(v)) {
+					if (typeof v.type === "function" && (c = bindings.getComponent(v))) break;
+				}
+				const phase = c && renderStart.has(c) ? "render" : "effect";
+				let name: string | null = null;
+				try {
+					if (c) name = bindings.getDisplayName(c.__v ?? c._vnode ?? vnode, config);
+				} catch {
+					// ignore
+				}
+				observer.onError(error, { phase, name, component: c, path: ownerPath(c?.__v ?? vnode) });
+			} catch {
+				// ignore
+			}
+		}
 		// A render threw: it never reaches `diffed`.
 		notRendering();
 		return prevCatchError(error, vnode, oldVNode, errorInfo);
+	};
+
+	const event = (e: any) => {
+		if (active && observer.onEvent && e) {
+			try {
+				observer.onEvent(e);
+			} catch {
+				// ignore
+			}
+		}
+		return prevEvent ? prevEvent(e) : e;
 	};
 
 	const unmount = (vnode: any) => {
@@ -409,7 +642,8 @@ export function instrumentRenders(
 	o.__c = commit;
 	options.unmount = unmount;
 	// Preact always has one (it rethrows when no boundary catches).
-	if (rendering && typeof prevCatchError === "function") o.__e = catchError;
+	if (typeof prevCatchError === "function") o.__e = catchError;
+	if (observer.onEvent) (options as any).event = event;
 	if (trackHookNames) {
 		o.__h = hook;
 		o.__a = hookName;
@@ -424,10 +658,14 @@ export function instrumentRenders(
 			if (o.__c === commit) o.__c = prevCommit;
 			if (options.unmount === unmount) options.unmount = prevUnmount;
 			if (o.__e === catchError) o.__e = prevCatchError;
+			if ((options as any).event === event) (options as any).event = prevEvent;
 			// Usually wrapped by now (the adapter, @preact/signals): only
 			// switched off then.
 			if (o.__h === hook) o.__h = prevHook;
 			if (o.__a === hookName) o.__a = prevHookName;
+			restoreSetState?.();
+			restoreSetState = null;
+			runningEffect = null;
 			active = false;
 			lastHookOwner = null;
 		},

@@ -30,6 +30,15 @@ import { RingBuffer } from "./agent/ring-buffer.js";
 import { instrumentRenders, type RenderLogEntry } from "./agent/render-log.js";
 import { SignalsStore, watchSignalsDebug, type SignalUpdate } from "./agent/signals.js";
 import { createAgentApi } from "./agent/api.js";
+import { createRenderSink } from "./agent/render-buffer.js";
+import {
+	createErrorLog,
+	createHmrLog,
+	weak,
+	type ErrorEntry,
+	type HmrEvent,
+	type HotLike,
+} from "./agent/errors.js";
 
 declare const __PDO_VERSION__: string;
 
@@ -42,6 +51,23 @@ export type { OverlayClientState, OverlayClientConfig } from "./shared.js";
 export const MAX_RENDER_LOG = 500;
 /** Remounts kept for the agent API. */
 export const MAX_REMOUNTS = 200;
+/** Errors and warnings kept for the agent API. */
+export const MAX_ERRORS = 200;
+/** HMR updates kept for the agent API. */
+export const MAX_HMR_EVENTS = 100;
+
+let hmrLog: ReturnType<typeof createHmrLog> | null = null;
+const pendingHot: HotLike[] = [];
+
+/**
+ * Records Vite's HMR updates and errors for the agent API (`getErrors()`,
+ * markers in `getRenders()`, `waitForUpdate()`). The Vite plugin calls it
+ * with `import.meta.hot`.
+ */
+export function watchHmr(hot: HotLike) {
+	if (hmrLog) hmrLog.connect(hot);
+	else pendingHot.push(hot);
+}
 
 function install() {
 	if (window.__PREACT_DEVTOOLS_OVERLAY__) return;
@@ -135,6 +161,14 @@ function install() {
 	if (agentApi) {
 		const hook = window.__PREACT_DEVTOOLS__;
 		const renders = new RingBuffer<RenderLogEntry>(MAX_RENDER_LOG, nextSeq);
+		const pushRender = createRenderSink(renders);
+		const errorBuffer = new RingBuffer<ErrorEntry>(MAX_ERRORS, nextSeq);
+		const errors = createErrorLog(errorBuffer);
+		errors.install(window);
+		const hmr = new RingBuffer<HmrEvent>(MAX_HMR_EVENTS, nextSeq);
+		hmrLog = createHmrLog(hmr, errors);
+		for (const hot of pendingHot.splice(0)) hmrLog.connect(hot);
+		const waitForUpdate = hmrLog.waitForUpdate;
 		let commit = 0;
 		const rendering = createRenderContext();
 		const registry = new SignalRegistry(rendering);
@@ -151,13 +185,20 @@ function install() {
 								options,
 								rendererConfig,
 								/^11\./.test(String(version)) ? bindingsV11 : bindingsV10,
-								entries => entries.forEach(e => renders.push(e)),
+								entries => entries.forEach(pushRender),
 								() => ++commit,
 								{
 									rendering,
 									hookNames,
 									onRerender: c => registry.rerendered(c),
 									onUnmount: c => registry.unmounted(c),
+									onError: (error, info) =>
+										errors.add(info.phase, error, {
+											...(info.name ? { name: info.name } : {}),
+											component: weak(info.component),
+											...(info.path ? { path: info.path } : {}),
+										}),
+									onEvent: e => errors.eventStarted(e),
 								},
 							);
 						} catch (err) {
@@ -182,6 +223,9 @@ function install() {
 			version: __PDO_VERSION__,
 			asyncTree: state.reusedExistingHook,
 			hookNames,
+			errors: errorBuffer,
+			hmr,
+			waitForUpdate,
 		});
 	}
 
