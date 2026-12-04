@@ -270,10 +270,16 @@ export const TOOLS: ToolDef[] = [
 		name: "interact",
 		title: "Click, type, press keys",
 		description:
-			'Play the user in the connected tab: click, type into a field, press a key, pick a select option, toggle a checkbox. Several steps run in order. Afterwards it reports what that caused: errors, renders (one line per component) and problems. Example: steps [{ "action": "type", "target": "[data-testid=search]", "text": "boom" }, { "action": "click", "target": "text=Save" }]. Changes app state, so the dev server rejects it unless the Vite plugin is configured with agentBridge: { allowUpdate: true }.',
+			'Play the user in the connected tab: click, type into a field, press a key, pick a select option, toggle a checkbox. Several steps run in order. Afterwards it reports what that caused: errors, renders (one line per component) and problems. Pass `read` to also get what the page shows afterwards (text, input values, checked state, how many elements match), instead of a get_dom call. When a target matches several elements (an "Add" button on every card), it says which one it used and gives a selector for only that one. Example: steps [{ "action": "type", "target": "[data-testid=search]", "text": "boom" }, { "action": "click", "target": "text=Save" }], read ["[data-testid=cart-count]"]. Changes app state, so the dev server rejects it unless the Vite plugin is configured with agentBridge: { allowUpdate: true }.',
 		inputSchema: schema(
 			{
 				steps: { type: "array", items: INTERACTION, minItems: 1, description: "Interactions, run in order." },
+				read: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						'Targets to read after the steps (CSS selector, text=… or label=…): the number of matches and each one\'s text, value or checked state, with its list row. E.g. ["[data-testid=cart-count]", ".todo input[type=checkbox]"].',
+				},
 				format: FORMAT,
 			},
 			["steps"],
@@ -281,7 +287,10 @@ export const TOOLS: ToolDef[] = [
 		readOnly: false,
 		async run(a, b) {
 			if (!Array.isArray(a.steps) || !a.steps.length) throw new Error("steps must be a non-empty array");
-			const { result } = await b.call("interact", [a.steps, opts({ format: format(a) })], str(a.tab, "tab"), {
+			if (a.read !== undefined && (!Array.isArray(a.read) || a.read.some(r => typeof r !== "string"))) {
+				throw new Error("read must be an array of strings");
+			}
+			const { result } = await b.call("interact", [a.steps, opts({ format: format(a), read: a.read })], str(a.tab, "tab"), {
 				timeout: 30_000,
 			});
 			return render(result);

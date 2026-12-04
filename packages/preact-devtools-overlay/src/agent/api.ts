@@ -6,7 +6,7 @@
 import type { ComponentTree, TreeNode } from "./tree.js";
 import type { Change, RenderLogEntry } from "./render-types.js";
 import type { ConsoleEntry, ErrorEntry, HmrEvent, HmrResult, NetworkEntry } from "./errors.js";
-import { performInteraction, snapshotDom, type Interaction } from "./interact.js";
+import { performInteraction, readTargets, snapshotDom, type Interaction } from "./interact.js";
 import type { RingBuffer } from "./ring-buffer.js";
 import type { SignalsStore, SignalUpdate } from "./signals.js";
 import type { Remount } from "./tree.js";
@@ -1147,18 +1147,29 @@ export function createAgentApi(deps: AgentApiDeps) {
 	 */
 	async function interact(
 		interactions: Interaction | Interaction[],
-		opts: { settle?: number; format?: Format } = {},
+		opts: { settle?: number; format?: Format; read?: string[] } = {},
 	) {
 		const list = Array.isArray(interactions) ? interactions : [interactions];
+		if (opts.read !== undefined && (!Array.isArray(opts.read) || opts.read.some(r => typeof r !== "string"))) {
+			throw new Error('read must be a list of targets, e.g. ["[data-testid=cart-count]", "text=Total"]');
+		}
 		const since = deps.currentSeq() + 1;
 		const done: string[] = [];
-		for (const i of list) {
-			done.push(await performInteraction(i));
+		for (const [n, i] of list.entries()) {
+			try {
+				done.push(await performInteraction(i));
+			} catch (err) {
+				// Say how far it got: the earlier steps did run.
+				if (n === 0 || !(err instanceof Error)) throw err;
+				throw new Error(`Step ${n + 1} failed: ${err.message} (after: ${done.join(". ")})`);
+			}
 			// Let each step render before the next (debounced renders, effects).
 			await new Promise(r => setTimeout(r, 30));
 		}
 		await settle(opts.settle ?? 200);
-		return report(since, `${done.join(". ")}.`, opts.format, { done });
+		const read = opts.read?.length ? readTargets(opts.read) : null;
+		const head = `${done.join(". ")}.${read ? `\n\nAfterwards:\n${read.map(l => `- ${l}`).join("\n")}` : ""}`;
+		return report(since, head, opts.format, { done, ...(read ? { read } : {}) });
 	}
 
 	function signalUpdateToJson(seq: number, u: SignalUpdate) {

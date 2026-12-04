@@ -82,6 +82,11 @@ Debugging a bug report? This loop covers most of it:
    text) or `label=Email` (the control with that label). `interact` fires
    real DOM events (pointer, mouse, keyboard, input), one task per typed
    character, so each keystroke renders on its own as it does for a user.
+   When a target matches several elements it uses the first, and says so
+   with a selector for only that one. Pass `{ read: ["[data-testid=count]"] }`
+   to get what those targets show afterwards (text, value, checked, number
+   of matches, list row) in the same answer: that checks the outcome
+   without a `getDom` call.
 4. **Fix the code, save, then `afterEdit()`.** It reports the errors,
    renders and problems since the HMR update. An update that landed before
    the call counts (every update since the previous `afterEdit()`, within a

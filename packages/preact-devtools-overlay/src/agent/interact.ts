@@ -13,6 +13,11 @@ export type Interaction =
 
 /** `text=Save` matches the innermost visible element whose text is (or starts with) "Save"; anything else is a CSS selector. */
 export function findElement(target: string): Element {
+	return findAll(target)[0]!;
+}
+
+/** Every element `target` matches, in document order (the first is the one `interact` uses). Throws when none does. */
+export function findAll(target: string): Element[] {
 	if (typeof target !== "string" || !target.trim()) {
 		throw new Error(
 			`target must be a non-empty string: a CSS selector ("[data-testid=save]"), "text=Save" or "label=Email". Got ${target === undefined ? "nothing" : JSON.stringify(target)}. Check the JSON quoting of the arguments.`,
@@ -23,11 +28,11 @@ export function findElement(target: string): Element {
 		const wanted = byLabel[1].trim().replace(/^["']|["']$/g, "").toLowerCase();
 		for (const label of Array.from(document.querySelectorAll("label"))) {
 			const text = (label.innerText ?? label.textContent ?? "").trim().replace(/\s+/g, " ").toLowerCase();
-			if ((text === wanted || text.startsWith(wanted)) && label.control) return label.control;
+			if ((text === wanted || text.startsWith(wanted)) && label.control) return [label.control];
 		}
 		for (const el of Array.from(document.querySelectorAll("[aria-label], [placeholder]"))) {
 			const text = (el.getAttribute("aria-label") ?? el.getAttribute("placeholder") ?? "").toLowerCase();
-			if (text === wanted) return el;
+			if (text === wanted) return [el];
 		}
 		throw new Error(`No form field labelled ${JSON.stringify(byLabel[1].trim())}`);
 	}
@@ -47,21 +52,79 @@ export function findElement(target: string): Element {
 			else if (label.startsWith(wanted) || aria?.startsWith(wanted)) prefix.push(node);
 		}
 		const candidates = exact.length ? exact : prefix;
-		// The innermost match: the element itself, not the wrappers around it.
-		const best = candidates.find(el => !candidates.some(other => other !== el && el.contains(other)));
-		if (!best) throw new Error(`No element with text ${JSON.stringify(text[1].trim())}`);
-		return best;
+		// The innermost matches: the elements themselves, not the wrappers around them.
+		const innermost = candidates.filter(el => !candidates.some(other => other !== el && el.contains(other)));
+		if (!innermost.length) throw new Error(`No element with text ${JSON.stringify(text[1].trim())}`);
+		return innermost;
 	}
-	let el: Element | null;
+	let els: Element[];
 	try {
-		el = document.querySelector(target);
+		els = Array.from(document.querySelectorAll(target)).filter(el => !el.closest("preact-devtools-overlay"));
 	} catch {
 		throw new Error(
 			`${JSON.stringify(target)} is not a valid CSS selector. Quote attribute values with double quotes ([aria-label="Delete note 1"]), or match by text with text=… or label=….`,
 		);
 	}
-	if (!el) throw new Error(`No element matches ${JSON.stringify(target)}`);
-	return el;
+	if (!els.length) throw new Error(`No element matches ${JSON.stringify(target)}`);
+	return els;
+}
+
+const ROW = 'li, tr, article, [role="row"], [role="listitem"], [role="option"]';
+
+function oneLine(el: Element, max: number): string {
+	const text = ((el as HTMLElement).innerText ?? el.textContent ?? "").trim().replace(/\s+/g, " ");
+	return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/**
+ * When `target` matches more than one element: which one `interact` used
+ * (its list row, if any) and a selector for only that one.
+ */
+function whichOne(target: string, el: Element): string {
+	let all: Element[];
+	try {
+		all = findAll(target);
+	} catch {
+		return "";
+	}
+	if (all.length < 2) return "";
+	const row = el.parentElement?.closest(ROW);
+	const where = row ? ` in the row ${JSON.stringify(oneLine(row, 40))}` : "";
+	return ` (the first of ${all.length} matches for ${JSON.stringify(target)}${where}; only this one: ${selectorFor(el)})`;
+}
+
+/** What an element shows: its text, or a form control's value or checked state. */
+function stateOf(el: Element): string {
+	if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) return el.checked ? "checked" : "unchecked";
+	if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+		return `value=${JSON.stringify(el.value)}`;
+	}
+	const text = oneLine(el, 80);
+	return text ? JSON.stringify(text) : "(empty)";
+}
+
+/**
+ * Reads what the page shows after an interaction, one line per target:
+ * how many elements match, and the text (or value, checked state) of each,
+ * with the list row it's in when there are several.
+ */
+export function readTargets(targets: string[]): string[] {
+	return targets.map(target => {
+		let els: Element[];
+		try {
+			els = findAll(target);
+		} catch (err) {
+			return `${target}: ${err instanceof Error ? err.message.replace(/\.$/, "") : String(err)} (0 matches)`;
+		}
+		if (els.length === 1) return `${target}: ${stateOf(els[0]!)}`;
+		const shown = els.slice(0, 8).map((el, i) => {
+			const row = el.parentElement?.closest(ROW);
+			const rowText = row ? oneLine(row, 30) : "";
+			const state = stateOf(el);
+			return `${i + 1}. ${state}${rowText && JSON.stringify(rowText) !== state ? ` (row ${JSON.stringify(rowText)})` : ""}`;
+		});
+		return `${target}: ${els.length} matches: ${shown.join(", ")}${els.length > 8 ? ", …" : ""}`;
+	});
 }
 
 function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
@@ -103,7 +166,7 @@ export async function performInteraction(i: Interaction): Promise<string> {
 			el.dispatchEvent(new Pointer("pointerup", opts));
 			el.dispatchEvent(new MouseEvent("mouseup", opts));
 			el.click();
-			return `Clicked ${describe(el)}`;
+			return `Clicked ${describe(el)}${whichOne(i.target, el)}`;
 		}
 		case "type": {
 			const el = findElement(i.target) as HTMLInputElement | HTMLTextAreaElement;
@@ -126,7 +189,7 @@ export async function performInteraction(i: Interaction): Promise<string> {
 				await nextTask();
 			}
 			el.dispatchEvent(new Event("change", { bubbles: true }));
-			return `Typed ${JSON.stringify(i.text)} into ${describe(el)}`;
+			return `Typed ${JSON.stringify(i.text)} into ${describe(el)}${whichOne(i.target, el)}`;
 		}
 		case "press": {
 			const el = i.target ? findElement(i.target) : (document.activeElement ?? document.body);
@@ -143,14 +206,14 @@ export async function performInteraction(i: Interaction): Promise<string> {
 			setNativeValue(el, i.value);
 			el.dispatchEvent(new Event("input", { bubbles: true }));
 			el.dispatchEvent(new Event("change", { bubbles: true }));
-			return `Selected ${JSON.stringify(i.value)} in ${describe(el)}`;
+			return `Selected ${JSON.stringify(i.value)} in ${describe(el)}${whichOne(i.target, el)}`;
 		}
 		case "check": {
 			const el = findElement(i.target) as HTMLInputElement;
 			if (!(el instanceof HTMLInputElement)) throw new Error(`${describe(el)} is not a checkbox or radio`);
 			const want = i.checked ?? true;
 			if (el.checked !== want) el.click();
-			return `${want ? "Checked" : "Unchecked"} ${describe(el)}`;
+			return `${want ? "Checked" : "Unchecked"} ${describe(el)}${whichOne(i.target, el)}`;
 		}
 		default:
 			throw new Error(`Unknown action ${JSON.stringify((i as any).action)}`);
@@ -180,7 +243,10 @@ function countExactText(text: string): number {
 
 export function selectorFor(el: Element): string {
 	const testid = el.getAttribute("data-testid");
-	if (testid) return `[data-testid=${cssString(testid)}]`;
+	// A test id repeated on every list row would only ever reach the first.
+	if (testid && document.querySelectorAll(`[data-testid=${cssString(testid)}]`).length === 1) {
+		return `[data-testid=${cssString(testid)}]`;
+	}
 	if (el.id && /^[A-Za-z][\w-]*$/.test(el.id)) return `#${el.id}`;
 	const aria = el.getAttribute("aria-label");
 	if (aria && document.querySelectorAll(`[aria-label=${cssString(aria)}]`).length === 1) return `[aria-label=${cssString(aria)}]`;
@@ -210,9 +276,12 @@ export function selectorFor(el: Element): string {
 	// Structural path from the closest element with an id or test id.
 	const parts: string[] = [];
 	for (let node: Element | null = el; node && node !== document.body; node = node.parentElement) {
-		const anchor = node.getAttribute("data-testid") ?? (node.id && /^[A-Za-z][\w-]*$/.test(node.id) ? node.id : null);
+		const testidHere = node.getAttribute("data-testid");
+		const anchor =
+			(testidHere && document.querySelectorAll(`[data-testid=${cssString(testidHere)}]`).length === 1 ? testidHere : null) ??
+			(node.id && /^[A-Za-z][\w-]*$/.test(node.id) ? node.id : null);
 		if (anchor && node !== el) {
-			parts.unshift(node.getAttribute("data-testid") ? `[data-testid=${cssString(anchor)}]` : `#${anchor}`);
+			parts.unshift(anchor === testidHere ? `[data-testid=${cssString(anchor)}]` : `#${anchor}`);
 			break;
 		}
 		const parent: Element | null = node.parentElement;

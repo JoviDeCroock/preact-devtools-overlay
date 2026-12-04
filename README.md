@@ -132,7 +132,7 @@ api.getProblems({ format: "text" });      // what's wrong, most severe first: er
 api.getErrors({ format: "text" });        // render/effect/handler errors, rejections, failed fetches,
                                           // console.error, Vite errors, with component and source line
 api.getDom({ format: "text" });           // headings and controls, with a target for interact()
-await api.interact({ action: "click", target: "text=Save" }); // plays the user, reports what it caused
+await api.interact({ action: "click", target: "text=Save" }, { read: ["#status"] }); // plays the user, reports what it caused and what #status shows
 await api.afterEdit();                    // after saving a file: errors, renders, problems since the HMR update
 api.getTree({ format: "text" });          // indented component tree
 api.inspect("[data-testid=save]");        // props, state, hooks, signals, source location

@@ -219,6 +219,60 @@ describe("agent diagnostics", () => {
 		expect(report).toContain('Typed "abc" into <input data-testid="q">');
 		expect(report).toMatch(/Field #\d+: 3 renders \(hooks 3[;)]/);
 		await expect(api.interact({ action: "click", target: "#nope" })).rejects.toThrow('No element matches "#nope"');
+		await expect(
+			api.interact([{ action: "type", target: "[data-testid=q]", text: "x" }, { action: "click", target: "#nope" }]),
+		).rejects.toThrow(/^Step 2 failed: No element matches "#nope" \(after: Typed "x" into/);
+	});
+
+	it("reads what the page shows afterwards, and says which of several matches it used", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		const items = ["Espresso", "Sencha", "Gift card"];
+		function Shop() {
+			const [cart, setCart] = hooks.useState<string[]>([]);
+			return h(
+				"div",
+				null,
+				h("p", { "data-testid": "count" }, `Cart (${cart.length})`),
+				h(
+					"ul",
+					null,
+					items.map(name =>
+						h(
+							"li",
+							{ key: name },
+							h("span", null, name),
+							h("input", { "data-testid": "qty", defaultValue: "1" }),
+							h("button", { class: "add", onClick: () => setCart([...cart, name]) }, "Add"),
+						),
+					),
+				),
+				h("label", null, h("input", { type: "checkbox", checked: cart.length > 1 }), "Free shipping"),
+			);
+		}
+		preact.render(h(Shop, null), container);
+		const report = (await api.interact(
+			[{ action: "click", target: "button.add" }, { action: "click", target: "li:nth-of-type(3) > button" }],
+			{ format: "text", read: ["[data-testid=count]", "[data-testid=qty]", "label=Free shipping", "text=Total"] },
+		)) as string;
+		expect(report).toContain(
+			'Clicked <button> ("Add") (the first of 3 matches for "button.add" in the row "EspressoAdd"; only this one: ',
+		);
+		const afterwards = report.slice(report.indexOf("Afterwards:"), report.indexOf("\n\nErrors"));
+		expect(afterwards).toBe(
+			[
+				"Afterwards:",
+				'- [data-testid=count]: "Cart (2)"',
+				'- [data-testid=qty]: 3 matches: 1. value="1" (row "EspressoAdd"), 2. value="1" (row "SenchaAdd"), 3. value="1" (row "Gift cardAdd")',
+				"- label=Free shipping: checked",
+				'- text=Total: No element with text "Total" (0 matches)',
+			].join("\n"),
+		);
+		// A test id repeated on every row isn't a selector for one of them.
+		const unique = /only this one: ([^)]+)\)/.exec(report)![1];
+		expect(unique).not.toContain("data-testid");
+		expect(document.querySelectorAll(unique)).toHaveLength(1);
+		await expect(api.interact({ action: "click", target: "text=Add" }, { read: "nope" as any })).rejects.toThrow(/read must be a list/);
 	});
 
 	it("marks HMR updates in the render log and waits for them in afterEdit", async () => {
