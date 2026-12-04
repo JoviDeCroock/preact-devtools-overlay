@@ -1060,7 +1060,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 		const problems = getProblems({ since, format: "text" }) as string;
 		return [
 			head,
-			`\nErrors since ${from} (cursor ${since}):\n${errors}`,
+			`\nErrors since ${from}${from.startsWith("cursor") ? "" : ` (cursor ${since})`}:\n${errors}`,
 			`\nRenders since:\n${getRenders({ since, format: "summary" })}`,
 			`\nProblems since:\n${problems}`,
 		].join("\n");
