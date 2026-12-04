@@ -10,7 +10,10 @@
 		"noEmit": true,
 		"skipLibCheck": false,
 		"noUncheckedSideEffectImports": true,
-		"types": []
+		"types": [],
+		"paths": {
+			"@vitejs/devtools/config": ["./vite-devtools-config.d.ts"]
+		}
 	},
 	"files": ["index.ts"]
 }
