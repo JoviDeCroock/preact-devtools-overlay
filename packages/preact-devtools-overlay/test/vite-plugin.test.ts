@@ -112,6 +112,70 @@ describe("preactDevtoolsOverlay()", () => {
 		expect(await configFor("build", "/")).not.toContain("openInEditor");
 	});
 
+	describe("Vite DevTools", () => {
+		const DOCK_URL = "/@preact-devtools-overlay/vite-devtools.js";
+		const devtoolsPlugins = [{ name: "vite:devtools:injection" }];
+
+		async function withDevTools(
+			options: PreactDevtoolsOverlayOptions = {},
+			{ base = "/", plugins = devtoolsPlugins }: { base?: string; plugins?: Array<{ name: string }> } = {},
+		) {
+			const all = preactDevtoolsOverlay({ signals: false, ...options });
+			const plugin = all[0] as any;
+			plugin.config({ root: process.cwd() }, { command: "serve", mode: "development" });
+			plugin.configResolved({ command: "serve", base, plugins });
+			const register = vi.fn();
+			await plugin.devtools.setup({ docks: { register } });
+			const code: string = await plugin.load.call({ resolve: async () => null, warn() {} }, plugin.resolveId(ENTRY_URL));
+			return { plugin, register, code };
+		}
+
+		it("moves the panel into a dock entry instead of the floating launcher", async () => {
+			const { plugin, register, code } = await withDevTools({ overlay: { tab: "insights" } });
+			expect(code).not.toContain("mountOverlay");
+			expect(register).toHaveBeenCalledTimes(1);
+			expect(register.mock.calls[0][0]).toMatchObject({
+				id: "preact-devtools-overlay",
+				title: "Preact",
+				type: "custom-render",
+				when: "clientType == embedded",
+				icon: expect.stringMatching(/^data:image\/svg\+xml,/),
+				renderer: { importFrom: DOCK_URL, importName: "default", eager: true },
+			});
+
+			const dock: string = await plugin.load(plugin.resolveId(DOCK_URL));
+			expect(dock).toContain("export default function setup(ctx)");
+			expect(dock).toContain(`mountOverlay({ ...options, parent: panel, embedded: true })`);
+			expect(dock).toContain(`const options = {"tab":"insights"};`);
+			expect(dock).toContain("devtools=off");
+		});
+
+		it("serves the dock script under `base`", async () => {
+			const { register } = await withDevTools({}, { base: "/app/" });
+			expect(register.mock.calls[0][0].renderer.importFrom).toBe(`/app${DOCK_URL}`);
+		});
+
+		it("keeps the floating launcher with `viteDevTools: false` and registers nothing", async () => {
+			const { register, code } = await withDevTools({ viteDevTools: false });
+			expect(register).not.toHaveBeenCalled();
+			expect(code).toContain("mountOverlay");
+		});
+
+		it("registers nothing with `overlay: false`", async () => {
+			const { register, code } = await withDevTools({ overlay: false });
+			expect(register).not.toHaveBeenCalled();
+			expect(code).not.toContain("mountOverlay");
+		});
+
+		it("mounts the floating launcher when Vite DevTools isn't installed", async () => {
+			const plugin = preactDevtoolsOverlay({ signals: false })[0] as any;
+			plugin.config({ root: process.cwd() }, { command: "serve", mode: "development" });
+			plugin.configResolved({ command: "serve", base: "/", plugins: [{ name: "vite:css" }] });
+			const code: string = await plugin.load.call({ resolve: async () => null, warn() {} }, plugin.resolveId(ENTRY_URL));
+			expect(code).toContain("mountOverlay");
+		});
+	});
+
 	it("tracks signal construction with the app's signals package", async () => {
 		const withSignals = path.resolve(import.meta.dirname, "../../../playground");
 		const { code, config } = await entryFor({}, withSignals);

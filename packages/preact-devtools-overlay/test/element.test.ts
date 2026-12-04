@@ -120,6 +120,34 @@ describe("<preact-devtools-overlay>", () => {
 		}
 	});
 
+	it("fills its parent when embedded", async () => {
+		const parent = document.createElement("div");
+		document.body.appendChild(parent);
+		// The floating one lives elsewhere and is unaffected.
+		const floating = mountOverlay();
+		const el = mountOverlay({ parent, embedded: true, tab: "signals" });
+		expect(el).not.toBe(floating);
+		expect(el.parentElement).toBe(parent);
+		expect(mountOverlay({ parent, embedded: true })).toBe(el);
+
+		await flush();
+		const shadow = el.shadowRoot!;
+		expect(el.embedded).toBe(true);
+		expect(el.open).toBe(false);
+		expect((shadow.querySelector(".drawer") as HTMLElement).hidden).toBe(false);
+		expect((shadow.querySelector(".launcher") as HTMLElement).hidden).toBe(true);
+		expect((shadow.querySelector(".close") as HTMLElement).hidden).toBe(true);
+		expect((shadow.querySelector(".resize-handle") as HTMLElement).hidden).toBe(true);
+		expect(mountSignalsPane).toHaveBeenCalledTimes(1);
+		// Being always open doesn't make the floating overlay open next time.
+		expect(JSON.parse(localStorage.getItem("preact-devtools-overlay:state")!)).toMatchObject({ open: false, tab: "signals" });
+
+		// Alt+Shift+D toggles the floating one only.
+		window.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, shiftKey: true, code: "KeyD" }));
+		expect((shadow.querySelector(".drawer") as HTMLElement).hidden).toBe(false);
+		expect(floating.open).toBe(true);
+	});
+
 	it("ignores unknown tab/position values", () => {
 		const el = mountOverlay();
 		el.setAttribute("tab", "nope");

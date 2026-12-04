@@ -15,6 +15,9 @@
  *   4. on the dev server, connects the agent bridge (see `bridge/server.ts`),
  *   5. lazily loads and mounts the `<preact-devtools-overlay>` element.
  *
+ * With Vite DevTools (`devtools: true` in the Vite config, Vite 8+), the
+ * panel is registered as a dock entry there instead of step 5.
+ *
  * Module scripts execute in document order, so all of this runs before the
  * app's own entry module.
  */
@@ -86,15 +89,37 @@ export interface PreactDevtoolsOverlayOptions {
 		| boolean
 		| {
 				open?: boolean;
-				tab?: "components" | "signals";
+				tab?: "components" | "signals" | "insights";
 				position?: "bottom-right" | "bottom-left" | "top-right" | "top-left";
 		  };
+	/**
+	 * When Vite DevTools is enabled (`devtools: true` in the Vite config, or
+	 * the `DevTools()` plugin from `@vitejs/devtools`), show the panel as a
+	 * "Preact" entry in its dock instead of the floating launcher. Pass
+	 * `false` to keep the floating launcher. Defaults to `true`.
+	 */
+	viteDevTools?: boolean;
+}
+
+/**
+ * The parts of `@vitejs/devtools-kit`'s plugin hook that this plugin uses,
+ * typed structurally so the kit stays an optional, type-free integration.
+ */
+interface ViteDevToolsContext {
+	docks: { register(entry: Record<string, unknown>): unknown };
 }
 
 const ENTRY_URL = "/@preact-devtools-overlay/entry.js";
 const ENTRY_ID = "\0preact-devtools-overlay:entry";
 const CONFIG_URL = "/@preact-devtools-overlay/config.js";
 const CONFIG_ID = "\0preact-devtools-overlay:config";
+const DOCK_URL = "/@preact-devtools-overlay/vite-devtools.js";
+const DOCK_ID = "\0preact-devtools-overlay:vite-devtools";
+const DOCK_ENTRY_ID = "preact-devtools-overlay";
+// The Preact logo in its brand colour, for the dock button.
+const DOCK_ICON = `data:image/svg+xml,${encodeURIComponent(
+	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="-256 -256 512 512"><path d="M0,-256 221.7,-128 221.7,128 0,256 -221.7,128 -221.7,-128z" fill="#673ab8"/><ellipse rx="75" ry="196" stroke-width="16" fill="none" stroke="#fff" transform="rotate(52.5)"/><ellipse rx="75" ry="196" stroke-width="16" fill="none" stroke="#fff" transform="rotate(-52.5)"/><circle r="34" fill="#fff"/></svg>`,
+)}`;
 
 const distDir = path.dirname(fileURLToPath(import.meta.url));
 const clientFile = path.join(distDir, "client.js");
@@ -159,6 +184,7 @@ export function preactDevtoolsOverlay(
 		signalsConsoleLogging = false,
 		overlay = true,
 		hookNames = true,
+		viteDevTools = true,
 	} = options;
 
 	let enableSignals = signals === true;
@@ -168,6 +194,9 @@ export function preactDevtoolsOverlay(
 	// Vite's own endpoint (its error overlay uses it), under `base`.
 	let openInEditor: string | null = null;
 	let serve = false;
+	// Vite DevTools hosts the panel in its dock (see `devtools.setup` below).
+	let inViteDevTools = false;
+	let dockUrl = DOCK_URL;
 	const bridgeOptions: AgentBridgeOptions | null =
 		options.agentBridge === false
 			? null
@@ -222,6 +251,14 @@ export function preactDevtoolsOverlay(
 		configResolved(config) {
 			const base = /^\//.test(config.base) ? config.base : "/";
 			openInEditor = config.command === "serve" ? `${base.replace(/\/?$/, "/")}__open-in-editor` : null;
+			dockUrl = `${base.replace(/\/?$/, "")}${DOCK_URL}`;
+			// Its `devtools.setup()` hook runs later, while the server starts; the
+			// entry module may be requested before that.
+			inViteDevTools =
+				viteDevTools &&
+				overlay !== false &&
+				config.command === "serve" &&
+				!!config.plugins?.some(p => p.name?.startsWith("vite:devtools"));
 		},
 
 		configureServer(server) {
@@ -232,6 +269,7 @@ export function preactDevtoolsOverlay(
 		resolveId(id) {
 			if (id === ENTRY_URL) return ENTRY_ID;
 			if (id === CONFIG_URL) return CONFIG_ID;
+			if (id === DOCK_URL) return DOCK_ID;
 		},
 
 		async load(id) {
@@ -241,6 +279,7 @@ export function preactDevtoolsOverlay(
 				const config = { agentApi, ...(openInEditor ? { openInEditor } : {}) };
 				return `window.__PREACT_DEVTOOLS_OVERLAY_CONFIG__ = ${JSON.stringify(config)};\n`;
 			}
+			if (id === DOCK_ID) return dockModule(overlay === false || overlay === true ? {} : overlay);
 			if (id !== ENTRY_ID) return;
 
 			const lines = [
@@ -289,7 +328,7 @@ export function preactDevtoolsOverlay(
 				);
 			}
 
-			if (overlay !== false) {
+			if (overlay !== false && !inViteDevTools) {
 				const mountOptions = typeof overlay === "object" ? overlay : {};
 				lines.push(
 					// Loaded lazily so the overlay never delays the app's own startup.
@@ -314,6 +353,26 @@ export function preactDevtoolsOverlay(
 		},
 	};
 
+	// Vite DevTools (`@vitejs/devtools`, Vite 8+) calls this on plugins that
+	// have it; everything else ignores it.
+	(main as Plugin & { devtools?: unknown }).devtools = {
+		setup(ctx: ViteDevToolsContext) {
+			if (!viteDevTools || overlay === false || !serve) return;
+			inViteDevTools = true;
+			ctx.docks.register({
+				id: DOCK_ENTRY_ID,
+				title: "Preact",
+				icon: DOCK_ICON,
+				type: "custom-render",
+				// The panel shows the live component tree of the page, so only
+				// in the dock embedded in the app, not the standalone window.
+				when: "clientType == embedded",
+				// Eager, so it can reopen the dock after "Reload and profile".
+				renderer: { importFrom: dockUrl, importName: "default", eager: true },
+			});
+		},
+	};
+
 	if (!hookNames) return [main];
 
 	const names: Plugin = {
@@ -332,6 +391,28 @@ export function preactDevtoolsOverlay(
 		},
 	};
 	return [main, names];
+}
+
+/**
+ * The dock entry's client script: mounts an embedded
+ * `<preact-devtools-overlay>` into the panel Vite DevTools gives it.
+ */
+function dockModule(mountOptions: { tab?: string }): string {
+	return `import { mountOverlay } from ${JSON.stringify(toPosix(overlayFile))};
+
+export default function setup(ctx) {
+	if (/[?&]devtools=off(&|$)/.test(location.search)) return;
+	const options = ${JSON.stringify(mountOptions.tab ? { tab: mountOptions.tab } : {})};
+	const mount = panel => mountOverlay({ ...options, parent: panel, embedded: true });
+	if (ctx.current.domElements.panel) mount(ctx.current.domElements.panel);
+	ctx.current.events.on("dom:panel:mounted", mount);
+	// "Reload and profile" needs the Components pane open to pick the
+	// recording back up, as the floating overlay does on its own.
+	if (window.__PREACT_DEVTOOLS_OVERLAY__?.reloadSession && !ctx.current.isActive) {
+		ctx.docks?.switchEntry?.(${JSON.stringify(DOCK_ENTRY_ID)});
+	}
+}
+`;
 }
 
 export default preactDevtoolsOverlay;
