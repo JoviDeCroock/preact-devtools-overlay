@@ -41,8 +41,9 @@ Debugging a bug report? This loop covers most of it:
 
 1. **`getProblems({ format: "text" })`**: what's wrong, most severe first.
    Errors (render, effect, event handler, uncaught, rejected promises,
-   `console.error`, failed `fetch`, Vite errors), render loops,
-   effects that re-run because a dependency is a new object or function
+   `console.error`, failed `fetch`, Vite errors), render loops (an effect
+   setting state every render; components that only render often, e.g. an
+   animation, are listed as frequent renders at info), effects that re-run because a dependency is a new object or function
    every render, lists keyed by index, remounts, leaked effects and slow
    renders. Each problem says where to look and what to call next.
 

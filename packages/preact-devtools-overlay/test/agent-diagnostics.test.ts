@@ -321,6 +321,37 @@ describe("agent diagnostics", () => {
 		expect(after.subscribers).toBe(before.subscribers);
 	});
 
+	it("reports frequent renders driven from outside as info, not as a render loop", async () => {
+		const { preact, signals, api } = env;
+		const { h } = preact;
+		// A display component: it shows a frame number and schedules nothing.
+		function Meter({ frame }: { frame: number }) {
+			return h("output", null, frame);
+		}
+		const tick = signals.signal(0);
+		function Clock() {
+			return h("time", null, tick.value);
+		}
+		const mark = api.mark();
+		for (let frame = 0; frame < 15; frame++) {
+			preact.render(h("div", null, h(Meter, { frame }), h(Clock, null)), container);
+			tick.value = frame;
+			await wait(16);
+		}
+		await wait(50);
+
+		const problems = api.getProblems({ since: mark }) as any[];
+		expect(problems.filter(p => p.kind === "render-loop")).toEqual([]);
+		const frequent = problems.filter(p => p.kind === "frequent-renders");
+		expect(frequent.map(p => p.target.name).sort()).toEqual(["Clock", "Meter"]);
+		for (const p of frequent) expect(p.severity).toBe("info");
+
+		const text = api.getProblems({ since: mark, format: "text" }) as string;
+		expect(text).not.toContain("Render loop");
+		expect(text).toMatch(/\[info\] Frequent renders: Meter #\d+ rendered \d+× in [\d.]+m?s \(\d+\/s\)/);
+		expect(text).toContain("Nothing in the render log ties them to an effect");
+	});
+
 	it("reports a render loop that stopped when the edit was applied as fixed", async () => {
 		const { client, preact, hooks, api } = env;
 		const { h } = preact;

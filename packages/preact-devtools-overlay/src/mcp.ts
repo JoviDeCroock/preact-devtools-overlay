@@ -198,7 +198,7 @@ export const TOOLS: ToolDef[] = [
 		name: "get_problems",
 		title: "Problems (start here)",
 		description:
-			"Start here. Ranked list of what is wrong in the running app, most severe first: errors (render, effect, event handler, uncaught, unhandled rejections, console.error/warn, Vite transform errors), render loops (with the effect and dependency that cause them), effects re-running because a dependency is a new object every render, lists keyed by index that keep stale state, components remounting, signal/effect leaks and slow renders. Each problem names the component and what to call next. Pass `since` (from mark) to only see what happened after that point.",
+			"Start here. Ranked list of what is wrong in the running app, most severe first: errors (render, effect, event handler, uncaught, unhandled rejections, console.error/warn, Vite transform errors), render loops (with the effect and dependency that cause them), frequent renders with no effect behind them (info: often an animation or a subscription), effects re-running because a dependency is a new object every render, lists keyed by index that keep stale state, components remounting, signal/effect leaks and slow renders. Each problem names the component and what to call next. Pass `since` (from mark) to only see what happened after that point.",
 		inputSchema: schema({ since: SINCE, format: FORMAT }),
 		readOnly: true,
 		run: (a, b) => callApi(b, "getProblems", [opts({ since: int(a.since, "since"), format: format(a) })], a.tab),

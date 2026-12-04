@@ -48,6 +48,7 @@ export type RenderFormat = Format | "summary";
 export type ProblemKind =
 	| "error"
 	| "render-loop"
+	| "frequent-renders"
 	| "unstable-deps"
 	| "index-keys"
 	| "remount"
@@ -719,7 +720,10 @@ export function createAgentApi(deps: AgentApiDeps) {
 
 		const rows = (renders.read({ since }) ?? []).map(({ seq, value }) => renderToJson(seq, value, since));
 
-		// Render loops: one entry collapsing many quick renders.
+		// Many quick renders, collapsed into one entry. A render loop only when
+		// the render log traces them to an effect (the component's own, or
+		// another's) setting state: frequency alone is also what an animation,
+		// a timer or a subscription driven from outside looks like.
 		const looping = new Set<string>();
 		const ongoingLoops = new Set<number>();
 		for (const r of rows) {
@@ -728,7 +732,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 			const rate = span > 0 ? (r.repeat / span) * 1000 : Infinity;
 			if (rate < 10) continue;
 			const who = `${r.name}${r.id !== null ? ` #${r.id}` : ""}`;
-			looping.add(r.id !== null ? `#${r.id}` : r.name);
+			const loop = !!r.cause;
+			if (loop) looping.add(r.id !== null ? `#${r.id}` : r.name);
 			const ongoing = now - r.time < 1000;
 			if (ongoing) ongoingLoops.add(r.seq);
 			const parts: string[] = [];
@@ -753,11 +758,16 @@ export function createAgentApi(deps: AgentApiDeps) {
 				}
 				parts.push(`The state is set by ${by}${why}. Setting it renders ${r.name} again, which runs the effect again.`);
 				if (run?.source) parts.push(`Effect: ${run.source}`);
+			} else {
+				parts.push(
+					"Nothing in the render log ties them to an effect setting state, so this may be an animation, a timer or a subscription. If it shouldn't update this often, see what triggers it.",
+				);
 			}
+			const stats = `rendered ${r.repeat}× in ${seconds(span)} (${Number.isFinite(rate) ? `${Math.round(rate)}/s` : "same frame"})${ongoing ? ", still rendering" : ""}`;
 			problems.push({
-				kind: "render-loop",
-				severity: "error",
-				title: `Render loop: ${who} rendered ${r.repeat}× in ${seconds(span)} (${Number.isFinite(rate) ? `${Math.round(rate)}/s` : "same frame"})${ongoing ? ", still rendering" : ""}`,
+				kind: loop ? "render-loop" : "frequent-renders",
+				severity: loop ? "error" : "info",
+				title: `${loop ? "Render loop" : "Frequent renders"}: ${who} ${stats}`,
 				...(parts.length ? { detail: parts.join(" ") } : {}),
 				target: target(r.id, r.name),
 				count: r.repeat,
@@ -955,7 +965,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 			if (lastUpdate && p.seq < lastUpdate.seq) p.stale = true;
 			const applied = latest?.value.appliedSeq;
 			if (
-				(p.kind === "render-loop" || p.kind === "unstable-deps") &&
+				(p.kind === "render-loop" || p.kind === "frequent-renders" || p.kind === "unstable-deps") &&
 				applied !== undefined &&
 				p.seq <= applied &&
 				!ongoingLoops.has(p.seq)
