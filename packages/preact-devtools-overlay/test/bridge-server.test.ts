@@ -323,7 +323,7 @@ describe("setupAgentBridge()", () => {
 			expect(error).toContain("It has applied no HMR update since it loaded 20s ago.");
 			expect(error).toContain("The dev server saw src/Cart.tsx change 19s ago, after that");
 			expect(error).toContain("Reload it once");
-			expect(bridge.tabs.list()[0]).toMatchObject({ lastSeen: 1_000_000, unapplied: { file: "src/Cart.tsx", at: 1_001_000 } });
+			expect(bridge.tabs.list()[0]).toMatchObject({ lastSeen: 1_000_000, changes: 1, unapplied: { file: "src/Cart.tsx", at: 1_001_000 } });
 
 			// The page applies the update: nothing left unapplied.
 			socket.message(EVENTS.state, { ...socket.state, hmr: { count: 1, files: ["/src/Cart.tsx"] } });

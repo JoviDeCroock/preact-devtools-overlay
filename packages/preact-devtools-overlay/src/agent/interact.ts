@@ -358,3 +358,43 @@ export function snapshotDom(
 	flush();
 	return lines.length ? lines.join("\n") : "(no headings or interactive elements)";
 }
+
+const LISTS = 'ul, ol, tbody, [role="list"], [role="listbox"], [role="grid"]';
+
+/** Item counts of the page's lists, to tell what an interaction added or removed. */
+export function countLists(): Map<Element, number> {
+	const out = new Map<Element, number>();
+	if (typeof document === "undefined") return out;
+	for (const el of Array.from(document.querySelectorAll(LISTS))) {
+		if (el.closest("preact-devtools-overlay")) continue;
+		out.set(el, el.children.length);
+	}
+	return out;
+}
+
+/** "ul.notes: 3 → 2 items" for each list whose length changed (or that appeared or went away). */
+export function listChanges(before: Map<Element, number>, after: Map<Element, number> = countLists()): string[] {
+	const lines: string[] = [];
+	// `ul.notes`, `ol#steps`, `tbody[data-testid="rows"]`: what the list is, not how to click it.
+	const name = (el: Element) => {
+		const testid = el.getAttribute("data-testid");
+		if (testid) return `${el.localName}[data-testid=${JSON.stringify(testid)}]`;
+		if (el.id) return `${el.localName}#${el.id}`;
+		const aria = el.getAttribute("aria-label");
+		if (aria) return `${el.localName}[aria-label=${JSON.stringify(aria)}]`;
+		const cls = el.classList[0];
+		return cls ? `${el.localName}.${cls}` : el.localName;
+	};
+	for (const [el, n] of after) {
+		const was = before.get(el);
+		if (was === undefined) {
+			if (n > 0) lines.push(`${name(el)}: new, ${n} item${n === 1 ? "" : "s"}`);
+		} else if (was !== n) {
+			lines.push(`${name(el)}: ${was} → ${n} item${n === 1 ? "" : "s"}`);
+		}
+	}
+	for (const [el, n] of before) {
+		if (!after.has(el) && n > 0) lines.push(`${el.localName} with ${n} item${n === 1 ? "" : "s"}: removed`);
+	}
+	return lines.slice(0, 5);
+}

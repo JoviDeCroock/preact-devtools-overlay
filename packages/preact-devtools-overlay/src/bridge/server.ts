@@ -168,7 +168,11 @@ export class TabRegistry<C = unknown> {
 	/** The dev server saw `file` change. */
 	noteChange(file: string) {
 		this.change = { file, at: this.now() };
+		this.changes++;
 	}
+
+	/** Source files the dev server saw change since it started. */
+	changes = 0;
 
 	info(tab: Tab, isDefault = false): TabInfo {
 		const since = tab.lastUpdate?.at ?? tab.connectedAt;
@@ -178,6 +182,7 @@ export class TabRegistry<C = unknown> {
 			lastActive: tab.lastActive,
 			connectedAt: tab.connectedAt,
 			lastSeen: tab.lastSeen,
+			changes: this.changes,
 			...(tab.lastUpdate ? { lastUpdate: tab.lastUpdate } : {}),
 			...(this.change && this.change.at > since ? { unapplied: this.change } : {}),
 			default: isDefault,

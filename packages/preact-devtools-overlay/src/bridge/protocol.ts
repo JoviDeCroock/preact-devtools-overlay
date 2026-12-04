@@ -93,6 +93,8 @@ export interface TabInfo extends TabState {
 	 * update (or after it connected). The tab may not run that edit yet.
 	 */
 	unapplied?: { file: string; at: number };
+	/** Source files the dev server saw change since it started (all tabs). */
+	changes?: number;
 	/** The tab requests go to when no `tab` is given. */
 	default: boolean;
 }

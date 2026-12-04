@@ -193,13 +193,14 @@ Or in `.mcp.json` (most other clients use the same shape):
 }
 ```
 
-Tools: `get_problems` (start here), `get_errors`, `after_edit`, `interact`,
-`get_dom`, `get_network`, `get_console`, `reload`, `open_page` (opens the app
-in a headless Chromium when the project has Playwright), `list_tabs`,
-`get_tree`, `find`, `inspect`, `why_did_render`, `get_renders`, `mark`,
-`get_signals`, `get_signal_updates`, `get_signal_graph`, `get_leaks`,
-`get_remounts`, `status` and `update`. They return the compact text format
-by default.
+Tools: `get_problems` (start here; with `component`, one component's
+problems, last renders, remounts and leaks), `get_errors`, `after_edit`,
+`interact`, `get_dom`, `get_network`, `get_console`, `reload`, `open_page`
+(opens the app in a headless Chromium when the project has Playwright),
+`list_tabs`, `get_tree`, `find`, `inspect`, `get_renders`, `mark`,
+`get_signals`, `get_signal_updates`, `get_signal_graph`, `status` and
+`update`. They return the compact text format by default. Their
+descriptions are kept short, since agents load them with every session.
 
 - **Finding the dev server.** On startup the dev server writes its URL, its
   root and a random token to a file in your user's cache directory

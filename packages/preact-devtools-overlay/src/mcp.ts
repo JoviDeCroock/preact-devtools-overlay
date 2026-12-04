@@ -66,6 +66,8 @@ interface ToolDef {
 
 /** What tools may need beyond the bridge. */
 export interface ToolContext {
+	/** Kept between calls of one MCP server. */
+	memory: { changes?: number };
 	/** Opens the app in a headless browser (needs Playwright in the project). */
 	openPage?(options: { url?: string; headed?: boolean }): Promise<string>;
 }
@@ -90,36 +92,22 @@ const INTERACTION = {
 	type: "object",
 	properties: {
 		action: { type: "string", enum: ["click", "type", "press", "select", "check"] },
-		target: {
-			type: "string",
-			description: 'CSS selector ("[data-testid=save]", "#email"), text=… to match visible text ("text=Save") or label=… for a form field by its label ("label=Show stats"). get_dom lists elements with a selector for each. Optional for press (defaults to the focused element).',
-		},
-		text: { type: "string", description: "type: the text, typed one character at a time (replaces the current value unless replace is false)." },
+		target: { type: "string", description: "Optional for press (the focused element)." },
+		text: { type: "string", description: "type: typed per character, replacing the value unless replace: false." },
 		replace: { type: "boolean" },
-		key: { type: "string", description: 'press: a key name ("Enter", "Escape", "ArrowDown", "a").' },
+		key: { type: "string", description: 'press: "Enter", "Escape", "a"…' },
 		value: { type: "string", description: "select: the option value." },
-		checked: { type: "boolean", description: "check: true (default) or false." },
+		checked: { type: "boolean", description: "check: default true." },
 	},
 	required: ["action"],
 	additionalProperties: false,
 } as const;
 
-const TAB = {
-	type: "string",
-	description:
-		"Which tab to ask: a tab id from list_tabs, or part of its URL (e.g. \"/settings\"). Default: the most recently focused visible tab.",
-} as const;
-const TARGET_DESCRIPTION =
-	'A component: its id ("#12" or "12", from get_tree/find; ids change on every page load), a component name ("TodoItem", must start with an uppercase letter) or a CSS selector ("[data-testid=save]").';
-const FORMAT = {
-	type: "string",
-	enum: ["text", "json"],
-	description: "\"text\" (default) is compact, one line per item. \"json\" returns structured data.",
-} as const;
-const SINCE = {
-	type: "integer",
-	description: "Only return entries recorded at or after this cursor (from the mark tool).",
-} as const;
+// Shared parameters are explained once, in the server instructions.
+const TAB = { type: "string" } as const;
+const TARGET_DESCRIPTION = '#id, component name or CSS selector.';
+const FORMAT = { type: "string", enum: ["text", "json"] } as const;
+const SINCE = { type: "integer" } as const;
 
 function schema(properties: Record<string, unknown>, required: string[] = []) {
 	return {
@@ -204,20 +192,30 @@ export const TOOLS: ToolDef[] = [
 		name: "get_problems",
 		title: "Problems (start here)",
 		description:
-			"Start here. Ranked list of what is wrong in the running app, most severe first: errors (render, effect, event handler, uncaught, unhandled rejections, console.error/warn, Vite transform errors), render loops (with the effect and dependency that cause them), frequent renders with no effect behind them (info: often an animation or a subscription), effects re-running because a dependency is a new object every render, lists keyed by index that keep stale state, duplicate keys (on the commit and interact step that made them), components remounting, signal/effect leaks and slow renders. Each problem names the component and what to call next. Pass `since` (from mark) to only see what happened after that point.",
-		inputSchema: schema({ since: SINCE, format: FORMAT }),
+			"Start here. What is wrong in the running app, most severe first: errors, render loops, effects re-running on unstable dependencies, key problems, remounts, leaked effects and signals, slow renders. Each problem is self-contained; follow its `next:` only when you need what it names. Pass `component` for one component's problems, last renders and why, remounts and leaks.",
+		inputSchema: schema({
+			since: SINCE,
+			component: { type: "string", description: TARGET_DESCRIPTION },
+			format: FORMAT,
+		}),
 		readOnly: true,
-		run: (a, b) => callApi(b, "getProblems", [opts({ since: int(a.since, "since"), format: format(a) })], a.tab),
+		run: (a, b) =>
+			callApi(
+				b,
+				"getProblems",
+				[opts({ since: int(a.since, "since"), component: a.component === undefined ? undefined : toTarget(a.component), format: format(a) })],
+				a.tab,
+			),
 	},
 	{
 		name: "get_errors",
 		title: "Errors and warnings",
 		description:
-			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, failed fetch() requests and unparsable JSON responses, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code (source-mapped) and the app's own stack frames; library frames (Preact, node_modules) are left out unless libraryFrames is true. Identical repeats are collapsed (×N).",
+			"Errors and warnings since page load, with component, owner path, source line (source-mapped) and the app's stack frames. Repeats collapse to ×N.",
 		inputSchema: schema({
 			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
-			libraryFrames: { type: "boolean", description: "Also show stack frames in libraries (node_modules, Vite's prebundled deps). Default false." },
+			last: { type: "integer", minimum: 1, description: "Default without since: 50." },
+			libraryFrames: { type: "boolean", description: "Also show frames in node_modules." },
 			format: FORMAT,
 		}),
 		readOnly: true,
@@ -233,30 +231,35 @@ export const TOOLS: ToolDef[] = [
 		name: "after_edit",
 		title: "Check an edit",
 		description:
-			"Call after saving a source file to verify the edit: reports the errors, renders (one line per component) and problems from the HMR update on. Updates that already landed since the last after_edit count (so saving first, then calling, is fine; several saves are reported together); otherwise it waits up to `timeout` ms for one. Also reports a Vite compile error, and a full page reload (state was reset). If no update lands, or the page doesn't answer, it says what the dev server knows (when the page last checked in, which edits it hasn't applied): call reload once then, rather than inspecting the old page.",
+			"After saving a file: the errors, renders and problems since the HMR update, and the page's other current problems. Updates since the last after_edit count; otherwise it waits for one. If none lands or the page doesn't answer, call reload once rather than inspecting the old page.",
 		inputSchema: schema({
-			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for an HMR update when none landed yet, in ms. Default 10000: updates usually land within a second." },
-			since: { type: "integer", description: "Report the updates after this cursor (from mark) instead of those since the last after_edit." },
+			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "ms to wait for an update. Default 5000, 1500 when no file changed since the last after_edit." },
+			since: { type: "integer", description: "Report from this cursor instead." },
 			format: FORMAT,
 		}),
 		readOnly: true,
-		async run(a, b) {
-			const timeout = int(a.timeout, "timeout") ?? 10_000;
-			const since = int(a.since, "since");
+		async run(a, b, context) {
 			const tab = str(a.tab, "tab");
+			// Nothing saved since the last call: don't wait long for an update.
+			const before = (await b.tabs().catch(() => [] as TabInfo[])).find(t => (tab ? t.id === tab || t.url.includes(tab) : t.default));
+			const changes = before?.changes;
+			const unchanged = changes !== undefined && context.memory.changes === changes;
+			if (changes !== undefined) context.memory.changes = changes;
+			const timeout = int(a.timeout, "timeout") ?? (unchanged ? 1500 : 5000);
+			const since = int(a.since, "since");
 			const args = opts({ timeout, since, format: format(a) });
 			try {
 				const { result, tab: answered } = await b.call("afterEdit", [args], tab, { timeout: timeout + 10_000 });
-				const text = render(result);
-				// The page answered without an update: say whether the dev server
-				// saw an edit this page didn't take.
+				let text = render(result);
 				if (/^No HMR update/.test(text)) {
 					const info = (await b.tabs().catch(() => [] as TabInfo[])).find(t => t.id === answered?.id);
-					if (info?.unapplied) {
-						const first = text.indexOf("\n");
-						const note = ` The dev server saw ${info.unapplied.file} change ${ago(Date.now() - info.unapplied.at)}, but this page applied no update since: call reload once to run the current code, then check again.`;
-						return first < 0 ? text + note : text.slice(0, first) + note + text.slice(first);
-					}
+					const first = text.indexOf("\n");
+					const note = info?.unapplied
+						? ` The dev server saw ${info.unapplied.file} change ${ago(Date.now() - info.unapplied.at)}, but this page applied no update since: call reload once to run the current code, then check again.`
+						: unchanged
+							? " No file changed on disk since the last after_edit: save the edit first."
+							: "";
+					if (note) text = first < 0 ? text + note : text.slice(0, first) + note + text.slice(first);
 				}
 				return text;
 			} catch (err) {
@@ -276,16 +279,11 @@ export const TOOLS: ToolDef[] = [
 		name: "interact",
 		title: "Click, type, press keys",
 		description:
-			'Play the user in the connected tab: click, type into a field, press a key, pick a select option, toggle a checkbox. Several steps run in order. Afterwards it reports what that caused: errors, renders (one line per component) and problems. Pass `read` to also get what the page shows afterwards (text, input values, checked state, how many elements match), instead of a get_dom call. When a target matches several elements (an "Add" button on every card), it says which one it used and gives a selector for only that one. Example: steps [{ "action": "type", "target": "[data-testid=search]", "text": "boom" }, { "action": "click", "target": "text=Save" }], read ["[data-testid=cart-count]"]. Changes app state, so the dev server rejects it unless the Vite plugin is configured with agentBridge: { allowUpdate: true }.',
+			'Act as the user: steps run in order, then it reports the errors, renders and problems they caused. `read` returns what targets show afterwards (text, value, checked, match count). Example: steps [{ "action": "type", "target": "label=Search", "text": "boom" }, { "action": "click", "target": "text=Save" }], read ["#count"]. Needs agentBridge: { allowUpdate: true }.',
 		inputSchema: schema(
 			{
-				steps: { type: "array", items: INTERACTION, minItems: 1, description: "Interactions, run in order." },
-				read: {
-					type: "array",
-					items: { type: "string" },
-					description:
-						'Targets to read after the steps (CSS selector, text=… or label=…): the number of matches and each one\'s text, value or checked state, with its list row. E.g. ["[data-testid=cart-count]", ".todo input[type=checkbox]"].',
-				},
+				steps: { type: "array", items: INTERACTION, minItems: 1 },
+				read: { type: "array", items: { type: "string" }, description: "Targets to read after the steps." },
 				format: FORMAT,
 			},
 			["steps"],
@@ -306,10 +304,10 @@ export const TOOLS: ToolDef[] = [
 		name: "get_dom",
 		title: "Page elements",
 		description:
-			"What's on the page, for interact: headings and interactive elements (buttons, links, inputs, selects), one line each with their text, value/state, a selector to use with interact, and the component that rendered them. Repeated list rows are collapsed. Pass `selector` to look inside one part of the page.",
+			"Headings and interactive elements, one line each: text, value or state, a target for interact, and the component that rendered it. Repeated rows are collapsed.",
 		inputSchema: schema({
-			selector: { type: "string", description: 'Only inside this element (CSS selector or text=…).' },
-			limit: { type: "integer", minimum: 1, description: "Max lines. Default 60." },
+			selector: { type: "string", description: "Only inside this element." },
+			limit: { type: "integer", minimum: 1, description: "Default 60." },
 		}),
 		readOnly: true,
 		run: (a, b) => callApi(b, "getDom", [opts({ selector: str(a.selector, "selector"), limit: int(a.limit, "limit") })], a.tab),
@@ -317,11 +315,10 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_network",
 		title: "Network requests",
-		description:
-			"fetch() requests since page load (last 200): method, URL, status, content type, duration and the line in the app that made the request. Failed requests and unparsable responses also show up in get_errors.",
+		description: "fetch() requests: method, URL, status, content type, duration and the line that made each.",
 		inputSchema: schema({
 			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
+			last: { type: "integer", minimum: 1, description: "Default without since: 50." },
 			format: FORMAT,
 		}),
 		readOnly: true,
@@ -331,11 +328,10 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_console",
 		title: "Console output",
-		description:
-			"Console output since page load (last 500): console.log/info/debug/warn/error, one line each, consecutive repeats collapsed (×N). Errors and warnings are also in get_errors, with stacks.",
+		description: "Console output, one line per message, repeats collapsed (×N).",
 		inputSchema: schema({
 			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 100." },
+			last: { type: "integer", minimum: 1, description: "Default without since: 100." },
 			level: { type: "string", enum: ["log", "info", "debug", "warn", "error"] },
 			format: FORMAT,
 		}),
@@ -352,7 +348,7 @@ export const TOOLS: ToolDef[] = [
 		name: "reload",
 		title: "Reload the page",
 		description:
-			"Reloads the tab (fresh state, e.g. after an edit HMR couldn't apply cleanly, or to drop effects and subscriptions the old code leaked) and waits for it to come back, then returns its problems. If the page is too busy to answer (a render loop), the dev server sends Vite's own full-reload instead. Needs agentBridge: { allowUpdate: true }.",
+			"Reloads the tab and returns its problems: fresh state, the current code, and no effects leaked by old code. Works when the page is too busy to answer. Needs agentBridge: { allowUpdate: true }.",
 		inputSchema: schema({}),
 		readOnly: false,
 		async run(a, b) {
@@ -391,12 +387,12 @@ export const TOOLS: ToolDef[] = [
 		name: "open_page",
 		title: "Open the app in a browser",
 		description:
-			"Opens the app in a headless Chromium (Playwright, from the project's node_modules) so the other tools have a tab to talk to, when no browser tab is connected. The page stays open until the MCP server exits. Default URL: the dev server's.",
+			"Opens the app in headless Chromium (Playwright from the project) when no tab is connected. The page lives as long as this MCP server process: a one-off script that exits closes it.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				url: { type: "string", description: "Page to open. Default: the dev server URL. A path (\"/settings\") is resolved against it." },
-				headed: { type: "boolean", description: "Show the browser window. Default false." },
+				url: { type: "string", description: "Default: the dev server URL. A path is resolved against it." },
+				headed: { type: "boolean" },
 			},
 			additionalProperties: false,
 		},
@@ -409,8 +405,7 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "list_tabs",
 		title: "List connected tabs",
-		description:
-			"List the browser tabs connected to the Vite dev server that can answer the other tools: id, URL, title, visibility and focus. The tab marked \"default\" answers when a tool is called without `tab`. Use this when several tabs are open, or when a tool says no tab is connected.",
+		description: "Connected browser tabs: id, URL, title, focus, and whether one went quiet or missed an edit. \"default\" answers tools called without `tab`.",
 		inputSchema: { type: "object", properties: {}, additionalProperties: false },
 		readOnly: true,
 		async run(_args, bridge) {
@@ -422,11 +417,10 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_tree",
 		title: "Component tree",
-		description:
-			'The Preact component tree of the page, like the Components tab of Preact Devtools. Text format is one component per line, indented by depth: `Name #id [class key="1"]`. Use `root` and `depth` to show only part of a large tree.',
+		description: "The component tree, one `Name #id [key]` per line, indented. Keyed list rows are collapsed.",
 		inputSchema: schema({
-			root: { type: "string", description: `Only show the subtree under this component. ${TARGET_DESCRIPTION}` },
-			depth: { type: "integer", minimum: 0, description: "How many levels to show below the roots. Default: 50." },
+			root: { type: "string", description: TARGET_DESCRIPTION },
+			depth: { type: "integer", minimum: 0, description: "Default 50." },
 			format: FORMAT,
 		}),
 		readOnly: true,
@@ -441,12 +435,11 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "find",
 		title: "Find components",
-		description:
-			"Find components by name (\"TodoItem\") or by a CSS selector for DOM elements they rendered (\"[data-testid=save]\", \"main .card\"). Returns id, name, kind, key and owner path for each match.",
+		description: "Components by name, or by a CSS selector for elements they rendered: id, name, key and owner path.",
 		inputSchema: schema(
 			{
-				query: { type: "string", description: "A component name (must start with an uppercase letter) or a CSS selector." },
-				limit: { type: "integer", minimum: 1, description: "Maximum number of matches. Default: 20." },
+				query: { type: "string" },
+				limit: { type: "integer", minimum: 1, description: "Default 20." },
 			},
 			["query"],
 		),
@@ -457,12 +450,13 @@ export const TOOLS: ToolDef[] = [
 		name: "inspect",
 		title: "Inspect a component",
 		description:
-			"Props, class state, hooks (useState/useReducer/useSignal/... values in call order, custom hooks with their children), signals the component read in its last render, the contexts it consumes with their value and the provider that supplies each (`provider: { id, path }`, or null for the default value), and the source location (file:line:column) of one component. Like selecting it in the Components tab, this re-runs its hooks to read them: inspect one component at a time, not every node of the tree, or pass hooks: false.",
+			"One component's props, state, hooks, signals, contexts (with their provider) and source line. Re-runs its hooks to read them: one component at a time, or hooks: false.",
 		inputSchema: schema(
 			{
 				target: { type: "string", description: TARGET_DESCRIPTION },
-				maxBytes: { type: "integer", minimum: 1000, description: "Cut the answer to about this many bytes. Default: 20000." },
-				hooks: { type: "boolean", description: "Set to false to skip reading hooks (no re-run). Default: true." },
+				hooks: { type: "boolean", description: "Default true." },
+				maxBytes: { type: "integer", minimum: 1000, description: "Default 20000." },
+				format: FORMAT,
 			},
 			["target"],
 		),
@@ -471,37 +465,20 @@ export const TOOLS: ToolDef[] = [
 			callApi(
 				b,
 				"inspect",
-				[toTarget(a.target), opts({ maxBytes: int(a.maxBytes, "maxBytes"), hooks: bool(a.hooks, "hooks") })],
+				[toTarget(a.target), opts({ maxBytes: int(a.maxBytes, "maxBytes"), hooks: bool(a.hooks, "hooks"), format: format(a) })],
 				a.tab,
 			),
-	},
-	{
-		name: "why_did_render",
-		title: "Why did a component render",
-		description:
-			"The last renders of one component with the reason and the values that changed. Reasons: mount, signal (a signal it read changed), hooks (useState/useReducer value changed), state (class state changed), props (a prop changed value), context (a consumed context's value changed), parent (parent re-rendered and passed equal props, a candidate for memo()), force (e.g. forceUpdate()).",
-		inputSchema: schema(
-			{
-				target: { type: "string", description: TARGET_DESCRIPTION },
-				last: { type: "integer", minimum: 1, description: "How many renders. Default: 5." },
-				format: FORMAT,
-			},
-			["target"],
-		),
-		readOnly: true,
-		run: (a, b) =>
-			callApi(b, "whyDidRender", [toTarget(a.target), opts({ last: int(a.last, "last"), format: format(a) })], a.tab),
 	},
 	{
 		name: "get_renders",
 		title: "Render log",
 		description:
-			"Every component render recorded since page load (last 500), oldest first, with the commit, the reason (mount, signal, hooks, state, props, context, parent, force) and the changed values, the effects the render ran (with the dependencies that changed) and which effect set the state that caused it. Identical renders are collapsed into one line with ×N. HMR updates show as \"— HMR update: file —\" lines. Example line: `[20] commit 4: TodoItem #1942 props (todo.done: false → true) 0ms`. To see what one interaction caused: call mark, have the interaction happen, then call this with `since`. Without `since`, returns the last 50. format \"summary\": one line per component (render counts by reason).",
+			"Renders since page load: commit, reason and changed values, effects run, and which effect set the state. Repeats collapse to ×N. Use with mark/since to see what one action caused; format summary gives one line per component.",
 		inputSchema: schema({
 			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N renders." },
-			target: { type: "string", description: `Only renders of this component. ${TARGET_DESCRIPTION}` },
-			format: { ...FORMAT, enum: ["text", "json", "summary"], description: `${FORMAT.description} "summary" is one line per component.` },
+			last: { type: "integer", minimum: 1, description: "Default without since: 50." },
+			target: { type: "string", description: TARGET_DESCRIPTION },
+			format: { type: "string", enum: ["text", "json", "summary"] },
 		}),
 		readOnly: true,
 		run: (a, b) =>
@@ -522,8 +499,7 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "mark",
 		title: "Mark a point in time",
-		description:
-			"Returns a cursor. Pass it as `since` to get_renders or get_signal_updates to only see what happened after this call, e.g. after the user clicked something or after an HMR update.",
+		description: "Returns a cursor to pass as `since`.",
 		inputSchema: schema({}),
 		readOnly: true,
 		async run(a, b) {
@@ -534,11 +510,10 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_signals",
 		title: "Signals",
-		description:
-			"Every Preact signal and computed the page created since load, including ones never read: current value, number of updates, number of subscribers, which components read them and which component created them. A computed's value is its cached value (listing never runs it). Name signals (`signal(v, { name: \"todos\" })`) to find them easily.",
+		description: "Every signal and computed the page created: value, updates, subscribers, readers and creator.",
 		inputSchema: schema({
-			name: { type: "string", description: "Only the signal(s) with this name." },
-			limit: { type: "integer", minimum: 1, description: "Maximum number of signals. Default: 200." },
+			name: { type: "string" },
+			limit: { type: "integer", minimum: 1, description: "Default 200." },
 			format: FORMAT,
 		}),
 		readOnly: true,
@@ -548,12 +523,11 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_signal_updates",
 		title: "Signal updates",
-		description:
-			"Signal and computed value changes recorded since page load (last 2000), oldest first, with previous and new values and what triggered recomputations. Without `since`, returns the last 100.",
+		description: "Signal value changes, with previous and new value and what triggered recomputations.",
 		inputSchema: schema({
 			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N updates." },
-			name: { type: "string", description: "Only updates of the signal with this name." },
+			last: { type: "integer", minimum: 1, description: "Default without since: 100." },
+			name: { type: "string" },
 			format: FORMAT,
 		}),
 		readOnly: true,
@@ -568,40 +542,15 @@ export const TOOLS: ToolDef[] = [
 	{
 		name: "get_signal_graph",
 		title: "Signal dependency graph",
-		description:
-			"The signal dependency graph as JSON `{ nodes, links }`: signals, computeds, effects and the components that read them, with links from each dependency to its dependents.",
+		description: "JSON { nodes, links }: signals, computeds, effects and component readers.",
 		inputSchema: schema({}),
 		readOnly: true,
 		run: (a, b) => callApi(b, "getSignalGraph", [], a.tab),
 	},
 	{
-		name: "get_leaks",
-		title: "Leaked effects and signals",
-		description:
-			"Effects still running after the component that created them unmounted (dispose them in a cleanup, or use useSignalEffect()), and components that create signals, computeds or effects on most re-renders without keeping them in a hook (use useSignal(), useComputed(), useSignalEffect() or useMemo()). Only knows about what components create while they render. One row per component instance.",
-		inputSchema: schema({ format: FORMAT }),
-		readOnly: true,
-		run: (a, b) => callApi(b, "getLeaks", [opts({ format: format(a) })], a.tab),
-	},
-	{
-		name: "get_remounts",
-		title: "Remounted components",
-		description:
-			"Components that unmounted and mounted again in the same commit, losing their state and DOM: an unstable or missing `key` (e.g. `key={Math.random()}` or an index key in a reordered list), or a component type created during render. Each row has the owner path and the old and new key. Without `since`, returns the last 50.",
-		inputSchema: schema({
-			since: SINCE,
-			last: { type: "integer", minimum: 1, description: "Only the last N remounts." },
-			format: FORMAT,
-		}),
-		readOnly: true,
-		run: (a, b) =>
-			callApi(b, "getRemounts", [opts({ since: int(a.since, "since"), last: int(a.last, "last"), format: format(a) })], a.tab),
-	},
-	{
 		name: "status",
 		title: "Devtools status",
-		description:
-			"Diagnostics for the tab: whether Preact attached (renderers > 0), number of components and roots, whether @preact/signals-debug is loaded, and buffer sizes. Use it when other tools return empty results.",
+		description: "Whether Preact attached, component count, signals support and buffer sizes. Use when other tools return nothing.",
 		inputSchema: schema({}),
 		readOnly: true,
 		async run(a, b) {
@@ -613,13 +562,13 @@ export const TOOLS: ToolDef[] = [
 		name: "update",
 		title: "Edit component state",
 		description:
-			'Change a value in a live component to test a hypothesis: kind "props" | "state" | "context" with a dot path ("todo.done"), or "hook" | "signal" with the index from inspect(). Changes app state, so the dev server rejects it unless the Vite plugin is configured with agentBridge: { allowUpdate: true }.',
+			'Set a value in a live component to test a hypothesis: kind props/state/context with a dot path ("todo.done"), or hook/signal with the index from inspect. Needs agentBridge: { allowUpdate: true }.',
 		inputSchema: schema(
 			{
 				target: { type: "string", description: TARGET_DESCRIPTION },
 				kind: { type: "string", enum: ["props", "state", "context", "hook", "signal"] },
-				path: { type: "string", description: 'Dot path for props/state/context ("todo.done"), index for hook/signal ("0").' },
-				value: { description: "The new value (any JSON value)." },
+				path: { type: "string" },
+				value: {},
 			},
 			["target", "kind", "path", "value"],
 		),
@@ -633,7 +582,13 @@ export const TOOLS: ToolDef[] = [
 	},
 ];
 
-const INSTRUCTIONS = `Reads the live Preact app in a browser tab open on the Vite dev server (preact-devtools-overlay): problems, errors, the component tree, render reasons, effects and signals. Start with get_problems: it ranks what is wrong and says what to call next. The page must be open in a browser; if a tool says no tab is connected, call open_page (headless) or ask the user to open it. To reproduce a bug: get_dom to see the elements and their selectors, then interact (click/type), which reports what the interaction caused. To verify a fix: save the file, then after_edit. Component ids change on every page load: get them from get_tree or find, or use component names and CSS selectors. To see what something re-rendered and why: mark, let it happen, then get_renders with since.`;
+const INSTRUCTIONS = `Reads the live Preact app in a browser tab on the Vite dev server: problems, errors, components, renders, effects, signals.
+- Start with get_problems. Each problem is self-contained; follow its next: only when you need what it names.
+- Reproduce: get_dom for elements and targets, then interact. Verify a fix: save, then after_edit. interact and after_edit already end with the page's other current problems, so no get_problems is needed after them.
+- If after_edit gets no update, or the page doesn't answer, reload once instead of inspecting the old page.
+- No tab connected: open_page, or ask the user to open the app.
+- Every tool takes tab (an id from list_tabs or part of the URL; default: the focused tab). since takes a cursor from mark or a [seq] number. format: text (default, compact) or json.
+- Components: #id (ids change on reload), a name ("TodoItem") or a CSS selector. Interact targets: CSS selector, text=Save or label=Email.`;
 
 function truncate(text: string): string {
 	if (text.length <= MAX_TOOL_TEXT) return text;
@@ -669,6 +624,8 @@ export function createMcpServer(options: McpServerOptions) {
 		error: { code, message, ...(data !== undefined ? { data } : {}) },
 	});
 
+	const memory: ToolContext["memory"] = {};
+
 	async function callTool(params: Record<string, unknown>) {
 		const tool = typeof params.name === "string" ? tools.get(params.name) : undefined;
 		if (!tool) return null;
@@ -677,7 +634,7 @@ export function createMcpServer(options: McpServerOptions) {
 			if (typeof args !== "object" || Array.isArray(args) || args === null) {
 				throw new Error("arguments must be an object");
 			}
-			const text = await tool.run(args as Record<string, unknown>, bridge, { openPage: options.openPage });
+			const text = await tool.run(args as Record<string, unknown>, bridge, { openPage: options.openPage, memory });
 			return { content: [{ type: "text", text: truncate(text) }] };
 		} catch (err) {
 			// Tool errors go back to the model, which can correct the call.
@@ -736,10 +693,8 @@ export function createMcpServer(options: McpServerOptions) {
 							description: t.description,
 							inputSchema: t.inputSchema,
 							annotations: {
-								title: t.title,
 								readOnlyHint: !!t.readOnly,
-								...(t.readOnly ? {} : { destructiveHint: false, idempotentHint: true }),
-								openWorldHint: false,
+								...(t.readOnly ? {} : { destructiveHint: false }),
 							},
 						})),
 					});

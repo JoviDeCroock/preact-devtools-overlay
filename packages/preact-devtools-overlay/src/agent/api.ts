@@ -5,8 +5,8 @@
  */
 import type { ComponentTree, TreeNode } from "./tree.js";
 import type { Change, RenderLogEntry } from "./render-types.js";
-import { isLibraryFrame, type ConsoleEntry, type ErrorEntry, type HmrEvent, type HmrResult, type NetworkEntry } from "./errors.js";
-import { performInteraction, readTargets, snapshotDom, type Interaction } from "./interact.js";
+import { isLibraryFrame, relativePaths, type ConsoleEntry, type ErrorEntry, type HmrEvent, type HmrResult, type NetworkEntry } from "./errors.js";
+import { countLists, listChanges, performInteraction, readTargets, snapshotDom, type Interaction } from "./interact.js";
 import type { RingBuffer } from "./ring-buffer.js";
 import type { SignalsStore, SignalUpdate } from "./signals.js";
 import type { Remount } from "./tree.js";
@@ -115,9 +115,11 @@ export interface AgentApiDeps {
 const HELP = `preact-devtools-overlay agent API (window.__PREACT_DEVTOOLS_OVERLAY__.api)
 
 Start here
-  getProblems({ since?, format? })        ranked problems: errors, render loops, effects re-running
+  getProblems({ since?, component?, format? })
+                                          ranked problems: errors, render loops, effects re-running
                                           on unstable dependencies, index/duplicate keys, remounts, leaks,
                                           slow renders. Each says what to look at next, when that adds something.
+                                          component: that component's problems, renders, remounts and leaks
   getErrors({ since?, last?, libraryFrames?, format? })
                                           render/effect/event handler errors, uncaught errors and
                                           rejections, console.error/warn, Vite errors, with the
@@ -143,7 +145,7 @@ Most queries accept { format: "text" } for a compact, token-friendly answer.
 Components
   getTree({ root?, depth?, format? })     component tree (what the Components tab shows)
   find(query, { limit? })                 [{ id, name, key, path }] matching a name or selector
-  inspect(target, { maxBytes?, hooks? })  props, state, hooks, contexts (with provider), signals,
+  inspect(target, { maxBytes?, hooks?, format? })  props, state, hooks, contexts (with provider), signals,
                                           source location
   update(target, kind, path, value)       kind: "props" | "state" | "context" (path: "a.b"),
                                           "hook" | "signal" (path: index from inspect())
@@ -691,8 +693,15 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return out;
 	}
 
-	/** `omitErrors`: leave errors out of the text, for reports that list them already. */
-	function getProblems(opts: { since?: number; format?: Format; omitErrors?: boolean } = {}) {
+	/**
+	 * `component`: only problems about that component, followed by its last
+	 * renders and why, its remounts and its leaks.
+	 * `omitErrors`: leave errors out of the text, for reports that list them already.
+	 */
+	function getProblems(
+		opts: { since?: number; format?: Format; component?: Target; omitErrors?: boolean; only?: (p: Problem) => boolean } = {},
+	): Problem[] | string | Record<string, unknown> {
+		if (opts.component !== undefined) return problemsFor(opts.component, opts);
 		const problems: Problem[] = [];
 		const since = opts.since;
 		const now = performance.now();
@@ -788,7 +797,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 				count: r.repeat,
 				seq: r.seq,
 				// With a cause, the detail already says what why_did_render would.
-				...(loop ? {} : { next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}` }),
+				...(loop ? {} : { next: `get_problems component=${r.id !== null ? `#${r.id}` : r.name} for what triggers its renders` }),
 			});
 		}
 
@@ -921,7 +930,9 @@ export function createAgentApi(deps: AgentApiDeps) {
 					title:
 						leak.problem === "outlived-component"
 							? `${leak.owner.name}${leak.instances ? ` (${leak.instances} unmounted instances)` : ""}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} still running after it unmounted${leak.inEffect ? " (created in its useEffect, never disposed)" : ""}`
-							: `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created on re-renders`,
+							: leak.problem === "created-in-render"
+								? `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created in render and kept nowhere (a new one every render or mount)`
+								: `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created on re-renders`,
 					detail: [
 						leak.names.length ? `Names: ${leak.names.join(", ")}.` : "",
 						leakFix(leak),
@@ -998,6 +1009,12 @@ export function createAgentApi(deps: AgentApiDeps) {
 			});
 		}
 
+		if (opts.only) {
+			const kept = problems.filter(opts.only);
+			problems.length = 0;
+			problems.push(...kept);
+		}
+
 		// Problems last seen before the latest edit may be fixed. A render loop
 		// (or effect re-running) that stopped once the new code was applied is
 		// the old code's, even after a cursor: the old code keeps rendering
@@ -1060,7 +1077,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 	}
 
 	async function afterEdit(opts: { timeout?: number; settle?: number; since?: number; format?: Format } = {}) {
-		const timeout = Math.min(Math.max(opts.timeout ?? 30_000, 0), 120_000);
+		const timeout = Math.min(Math.max(opts.timeout ?? 5_000, 0), 120_000);
 		const settleMs = opts.settle ?? 300;
 		const called = deps.currentSeq() + 1;
 		if (!deps.waitForUpdate) throw new Error("afterEdit() needs the Vite plugin (HMR events)");
@@ -1112,15 +1129,30 @@ export function createAgentApi(deps: AgentApiDeps) {
 		extra: Record<string, unknown> = {},
 		from = `cursor ${since}`,
 	) {
+		// The whole page, not only since the cursor: what is still wrong from
+		// before, so no get_problems call is needed for that.
+		const recent = getProblems({ since }) as Problem[];
+		const shown = new Set(recent.map(p => p.title));
+		const current = (getProblems() as Problem[]).filter(p => !p.stale);
+		const others = current.filter(p => !shown.has(p.title));
 		if (format !== "text") {
 			return {
 				...extra,
 				since,
 				errors: getErrors({ since }) as unknown[],
-				problems: getProblems({ since }) as Problem[],
+				problems: recent,
 				renders: getRenders({ since, format: "summary" }) as string,
+				otherCurrentProblems: others,
 			};
 		}
+		const verdict = !current.length
+			? "Whole page: no current problems."
+			: !others.length
+				? "Whole page: no other current problems."
+				: `Whole page: ${others.length} other current problem${others.length === 1 ? "" : "s"}, from before:\n${others
+						.slice(0, 5)
+						.map(p => `- [${p.severity}] ${p.title.split("\n")[0]}`)
+						.join("\n")}${others.length > 5 ? `\n- … ${others.length - 5} more (get_problems)` : ""}`;
 		// Each error once, with its stack: the problems below leave them out.
 		const rows = (getErrors({ since }) as Array<ReturnType<typeof errorToJson>>).filter(
 			r => !(deps.duplicateKeys && r.kind === "console.error" && DUPLICATE_KEY_WARNING.test(r.message)),
@@ -1136,6 +1168,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 			`\nErrors since ${from}${from.startsWith("cursor") ? "" : ` (cursor ${since})`}:\n${errors}`,
 			`\nRenders since:\n${getRenders({ since, format: "summary" })}`,
 			`\nProblems since:\n${problems}`,
+			`\n${verdict}`,
 		].join("\n");
 	}
 
@@ -1207,6 +1240,50 @@ export function createAgentApi(deps: AgentApiDeps) {
 	/** Recent interact() calls: the cursor each step started at, to tell which step caused something. */
 	const calls: Array<{ steps: Array<{ from: number; text: string }>; end: number }> = [];
 
+	/** Problems about one component, then its renders, remounts and leaks. */
+	function problemsFor(component: Target, opts: { since?: number; format?: Format }) {
+		const byName = typeof component === "string" && nameQuery(component);
+		const ids = byName ? [] : findIds(component, 1000);
+		const names = new Set(byName ? [component as string] : ids.map(id => tree.get(id)?.name).filter((n): n is string => !!n));
+		// A name: in the tree, or rendered before (it may have unmounted since).
+		const known = !byName || findIds(component, 1).length > 0 || (getRenders({ target: component, last: 1 }) as unknown[]).length > 0;
+		if (!names.size || !known) {
+			throw new Error(`No component found for ${typeof component === "string" ? JSON.stringify(component) : String(component)}`);
+		}
+		const label = [...names].join(", ");
+		const about = (name: string | undefined) => !!name && names.has(name);
+		const only = (p: Problem) => about(p.target?.name);
+		const target = byName ? component : ids[0]!;
+		const leaks = (getLeaks() as any[]).filter(l => about(l.owner.name));
+		const remounts = (getRemounts({ since: opts.since, last: 1000 }) as any[]).filter(r => about(r.name)).slice(-10);
+		if (opts.format !== "text") {
+			return {
+				problems: getProblems({ since: opts.since, only }),
+				renders: getRenders({ target, since: opts.since, last: 5 }),
+				remounts,
+				leaks,
+			};
+		}
+		let problems = getProblems({ since: opts.since, format: "text", only }) as string;
+		if (/^No (problems found|current problems)/.test(problems)) problems = `No problems involve ${label}.`;
+		const out = [problems, `\nLast renders of ${label}, and why:\n${getRenders({ target, since: opts.since, last: 5, format: "text" })}`];
+		if (remounts.length) {
+			out.push(
+				`\nRemounts of ${label}:\n${remounts
+					.map(r => `[${r.seq}] ${r.path}: ${r.prevKey !== r.key ? `key ${JSON.stringify(r.prevKey)} → ${JSON.stringify(r.key)}` : "same key"}${r.afterHmr ? " (after an HMR update)" : ""}`)
+					.join("\n")}`,
+			);
+		}
+		if (leaks.length) {
+			out.push(
+				`\nLeaks of ${label}:\n${leaks
+					.map(l => `${l.count} ${l.kind}${l.count === 1 ? "" : "s"}${l.names.length ? ` (${l.names.join(", ")})` : ""}: ${l.problem === "outlived-component" ? "still running after it unmounted" : "created on re-renders"}. ${leakFix(l)}`)
+					.join("\n")}`,
+			);
+		}
+		return out.join("\n");
+	}
+
 	/** "step 2 of 3 of interact (Clicked …)" for something recorded at `seq` during an interact() call. */
 	function stepFor(seq: number): string | null {
 		let call: (typeof calls)[number] | undefined;
@@ -1228,6 +1305,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 		}
 		const since = deps.currentSeq() + 1;
 		const done: string[] = [];
+		const lists = countLists();
 		const call = { steps: [] as Array<{ from: number; text: string }>, end: Infinity };
 		calls.push(call);
 		if (calls.length > 20) calls.shift();
@@ -1247,8 +1325,15 @@ export function createAgentApi(deps: AgentApiDeps) {
 		await settle(opts.settle ?? 200);
 		call.end = deps.currentSeq();
 		const read = opts.read?.length ? readTargets(opts.read) : null;
-		const head = `${done.join(". ")}.${read ? `\n\nAfterwards:\n${read.map(l => `- ${l}`).join("\n")}` : ""}`;
-		return report(since, head, opts.format, { done, ...(read ? { read } : {}) });
+		const changed = listChanges(lists);
+		const head = [
+			`${done.join(". ")}.`,
+			changed.length ? `\nLists: ${changed.join("; ")}` : "",
+			read ? `\nAfterwards:\n${read.map(l => `- ${l}`).join("\n")}` : "",
+		]
+			.filter(Boolean)
+			.join("\n");
+		return report(since, head, opts.format, { done, ...(read ? { read } : {}), ...(changed.length ? { lists: changed } : {}) });
 	}
 
 	function signalUpdateToJson(seq: number, u: SignalUpdate) {
@@ -1476,12 +1561,14 @@ export function createAgentApi(deps: AgentApiDeps) {
 			? l.inEffect
 				? "Return the dispose function from that effect (useEffect(() => effect(...), [])), or use useSignalEffect()."
 				: "Dispose it in a cleanup, or use useSignalEffect()."
-			: "Create it once: useSignal(), useComputed(), useSignalEffect() or useMemo().";
+			: l.problem === "created-in-render"
+				? "Create it once: useSignal() or useComputed() (or useMemo). If something else keeps it (a closure, a store), ignore this."
+				: "Create it once: useSignal(), useComputed(), useSignalEffect() or useMemo().";
 	}
 
 	function getLeaks(opts: { format?: Format } = {}) {
 		type Leak = {
-			problem: "outlived-component" | "created-on-rerender";
+			problem: "outlived-component" | "created-on-rerender" | "created-in-render";
 			/** `id` is null once the component has unmounted. */
 			owner: { id: number | null; name: string };
 			kind: "effect" | "signal" | "computed";
@@ -1517,6 +1604,37 @@ export function createAgentApi(deps: AgentApiDeps) {
 			heldCache.set(own, set);
 			return set;
 		};
+		// Everything an owner keeps: its hooks' values and its own fields,
+		// a few levels deep (a store object in a useMemo, `this.count`).
+		const keptCache = new Map<OwnerRecord, Set<unknown>>();
+		const kept = (own: OwnerRecord) => {
+			let set = keptCache.get(own);
+			if (set) return set;
+			set = new Set();
+			const c = own.ref.deref() as Record<string, unknown> | undefined;
+			const queue: Array<[unknown, number]> = [];
+			for (const state of hookList(c) ?? []) queue.push([state?._value !== undefined ? state._value : state?.__, 0]);
+			if (c) {
+				for (const key of Object.keys(c)) {
+					// Preact's own fields (mangled), props and context aren't the component's to keep.
+					if (key.startsWith("_") || key === "props" || key === "context") continue;
+					queue.push([c[key], 0]);
+				}
+			}
+			let visits = 0;
+			while (queue.length && visits++ < 2000) {
+				const [value, depth] = queue.shift()!;
+				if (!value || typeof value !== "object" || set.has(value)) continue;
+				set.add(value);
+				// A signal: kept, and not walked into (its subscribers aren't ours).
+				if (typeof (value as any).peek === "function" || depth >= 4 || (value as any).nodeType) continue;
+				const children =
+					value instanceof Map ? [...value.values()] : value instanceof Set ? [...value] : Array.isArray(value) ? value : Object.values(value);
+				for (const child of children.slice(0, 200)) queue.push([child, depth + 1]);
+			}
+			keptCache.set(own, set);
+			return set;
+		};
 		// Per owner and kind: a memoized computed doesn't excuse a leaking effect.
 		const memoized = new Set<string>();
 		const kindOf = (entry: RegistryEntry, obj: unknown) =>
@@ -1536,6 +1654,19 @@ export function createAgentApi(deps: AgentApiDeps) {
 				let problem: Leak["problem"] | null = null;
 				if (kind === "effect" && own.unmounted && !disposed) problem = "outlived-component";
 				else if (
+					kind !== "effect" &&
+					!entry.createdOnRerender &&
+					!entry.inEffect &&
+					!own.unmounted &&
+					!createsOnRerender(own) &&
+					!kept(own).has(obj)
+				) {
+					// Created on the first render and kept nowhere on the component:
+					// the next render (or mount) makes another. Remounts hide it
+					// from the re-render test.
+					problem = "created-in-render";
+				}
+				else if (
 					entry.createdOnRerender &&
 					!disposed &&
 					!own.unmounted &&
@@ -1547,7 +1678,11 @@ export function createAgentApi(deps: AgentApiDeps) {
 				if (!problem) continue;
 				// One group per mounted instance; unmounted instances of a
 				// component share one (toggling it 20 times is one problem).
-				const key = own.unmounted ? `${problem}:${kind}:unmounted:${own.name}` : `${problem}:${kind}:${own.seq}`;
+				// Created in render: one row per component, however many rows of a list.
+				const key =
+					own.unmounted || problem === "created-in-render"
+						? `${problem}:${kind}:byname:${own.name}`
+						: `${problem}:${kind}:${own.seq}`;
 				let leak = groups.get(key);
 				if (!leak) {
 					leak = {
@@ -1586,7 +1721,9 @@ export function createAgentApi(deps: AgentApiDeps) {
 					const who = `${l.owner.name}${l.owner.id !== null ? ` #${l.owner.id}` : ""}${l.instances ? ` (${l.instances} unmounted instances)` : ""}`;
 					return l.problem === "outlived-component"
 						? `${who}: ${what} still running after it unmounted${l.inEffect ? ", created in its useEffect/useLayoutEffect" : ""}. ${leakFix(l)}`
-						: `${who}: ${what} alive, created during ${l.rerenders!.creating} of its ${l.rerenders!.total} re-renders. ${leakFix(l)}`;
+						: l.problem === "created-in-render"
+							? `${who}: ${what} created while it rendered and kept in no hook or field, so each render or mount makes a new one. ${leakFix(l)}`
+							: `${who}: ${what} alive, created during ${l.rerenders!.creating} of its ${l.rerenders!.total} re-renders. ${leakFix(l)}`;
 				})
 				.join("\n");
 		}
@@ -1733,7 +1870,30 @@ export function createAgentApi(deps: AgentApiDeps) {
 			if (node.children.length) out.push(`${indent}  … ${node.children.length} children`);
 			return;
 		}
-		for (const child of node.children) treeToText(child, depth - 1, `${indent}  `, out);
+		// Keyed list rows of one component: the first few, then a count.
+		const children = node.children;
+		for (let i = 0; i < children.length; ) {
+			const first = tree.get(children[i]!);
+			let end = i + 1;
+			if (first && keyOf(first)) {
+				while (end < children.length) {
+					const next = tree.get(children[end]!);
+					if (!next || next.name !== first.name || !keyOf(next)) break;
+					end++;
+				}
+			}
+			if (end - i < 6) {
+				for (; i < end; i++) treeToText(children[i]!, depth - 1, `${indent}  `, out);
+				continue;
+			}
+			for (let j = i; j < i + 2; j++) treeToText(children[j]!, depth - 1, `${indent}  `, out);
+			const rest = children.slice(i + 2, end);
+			const last = tree.get(rest[rest.length - 1]!)!;
+			out.push(
+				`${indent}  … ${rest.length} more ${first!.name} rows (#${rest[0]} key=${JSON.stringify(keyOf(tree.get(rest[0]!)!))} … #${last.id} key=${JSON.stringify(keyOf(last))}): get_tree root=#id for one`,
+			);
+			i = end;
+		}
 	}
 
 	function hooksToJson(data: any[] | null, component: object | null): unknown[] | null {
@@ -1797,7 +1957,54 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return out.length ? out : null;
 	}
 
-	function inspect(target: Target, opts: { maxBytes?: number; hooks?: boolean } = {}) {
+	/** One line of JSON, cut at `max` characters. */
+	function brief(value: unknown, max = 200): string {
+		let text: string;
+		try {
+			text = JSON.stringify(value) ?? String(value);
+		} catch {
+			text = String(value);
+		}
+		return text.length > max ? `${text.slice(0, max)}…` : text;
+	}
+
+	function inspectText(out: Record<string, any>): string {
+		// Absolute in JSON (the editor link needs it), relative to the project here.
+		const head = `${out.name} #${out.id} (${out.kind}${out.key ? `, key ${JSON.stringify(out.key)}` : ""})${out.source ? ` at ${relativePaths(out.source)}` : ""}`;
+		const lines = [head, `path: ${out.path}`];
+		if (out.props && Object.keys(out.props).length) lines.push(`props: ${brief(out.props, 400)}`);
+		if (out.state) lines.push(`state: ${brief(out.state, 400)}`);
+		const hook = (h: any, depth: number): void => {
+			const pad = "  ".repeat(depth);
+			if (h?.children) {
+				lines.push(`${pad}${h.hook}${h.debugValue !== undefined ? ` ${brief(h.debugValue)}` : ""}`);
+				for (const child of h.children) hook(child, depth + 1);
+				return;
+			}
+			if (h) lines.push(`${pad}[${h.index}] ${h.hook}${h.name ? ` ${h.name}` : ""}: ${brief(h.value)}`);
+		};
+		if (Array.isArray(out.hooks) && out.hooks.length) {
+			lines.push("hooks:");
+			for (const h of out.hooks) hook(h, 1);
+		} else if (typeof out.hooks === "string") {
+			lines.push(`hooks: ${out.hooks}`);
+		}
+		if (out.signals) {
+			lines.push("signals read:");
+			for (const sig of out.signals) lines.push(`  [${sig.index}] ${sig.type} ${sig.name ?? "(anonymous)"}: ${brief(sig.value)}`);
+		}
+		if (out.contexts) {
+			lines.push("contexts:");
+			for (const ctx of out.contexts) {
+				lines.push(`  ${ctx.name}: ${brief(ctx.value)} (${ctx.provider ? `from ${ctx.provider.path ?? `#${ctx.provider.id}`}` : "default value"})`);
+			}
+		}
+		if (out.context && Object.keys(out.context).length) lines.push(`legacy context: ${brief(out.context)}`);
+		if ("suspended" in out) lines.push(`suspended: ${out.suspended}`);
+		return lines.join("\n");
+	}
+
+	function inspect(target: Target, opts: { maxBytes?: number; hooks?: boolean; format?: Format } = {}) {
 		const id = resolve(target);
 		const r = rendererFor(id);
 		const vnode = r?.getVNodeById(id);
@@ -1842,7 +2049,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 			context: toAgentValue(withoutInternalContext(c?.context)) ?? null,
 			...(data?.canSuspend ? { suspended: data.suspended } : {}),
 		};
-		return fitToBudget(out, opts.maxBytes ?? 20_000);
+		const fitted = fitToBudget(out, opts.maxBytes ?? 20_000);
+		return opts.format === "text" ? inspectText(fitted as Record<string, any>) : fitted;
 	}
 
 	function update(target: Target, kind: string, path: string | number | Array<string | number>, value: unknown) {

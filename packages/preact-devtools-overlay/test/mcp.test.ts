@@ -109,19 +109,18 @@ describe("MCP server", () => {
 			"get_tree",
 			"find",
 			"inspect",
-			"why_did_render",
 			"get_renders",
 			"mark",
 			"get_signals",
 			"get_signal_updates",
 			"get_signal_graph",
-			"get_leaks",
-			"get_remounts",
 			"status",
 			"update",
 		]);
+		// The list is sent with every session: keep it small.
+		expect(JSON.stringify(res.result).length).toBeLessThan(11_500);
 		for (const tool of res.result.tools) {
-			expect(tool.description.length).toBeGreaterThan(50);
+			expect(tool.description.length).toBeGreaterThan(20);
 			expect(tool.inputSchema.type).toBe("object");
 			expect(tool.annotations.readOnlyHint).toBe(!["update", "interact", "reload", "open_page"].includes(tool.name));
 			if (tool.name !== "list_tabs" && tool.name !== "open_page") expect(tool.inputSchema.properties.tab).toBeDefined();
@@ -139,23 +138,19 @@ describe("MCP server", () => {
 		expect(JSON.parse(inspect.result.content[0].text)).toEqual({ id: 2, name: "Counter" });
 
 		await handle(rpc(3, "tools/call", { name: "get_renders", arguments: { since: "42", target: "TodoItem", format: "json" } }));
-		await handle(rpc(4, "tools/call", { name: "why_did_render", arguments: { target: "[data-testid=save]" } }));
+		await handle(rpc(4, "tools/call", { name: "get_problems", arguments: { component: "#7", since: 3 } }));
 		const mark: any = await handle(rpc(5, "tools/call", { name: "mark" }));
 		expect(mark.result.content[0].text).toBe("since: 42");
-		await handle(rpc(6, "tools/call", { name: "get_leaks" }));
-		await handle(rpc(7, "tools/call", { name: "get_remounts", arguments: { since: 3 } }));
-		await handle(rpc(8, "tools/call", { name: "inspect", arguments: { target: "Counter", hooks: false } }));
+		await handle(rpc(8, "tools/call", { name: "inspect", arguments: { target: "Counter", hooks: false, format: "json" } }));
 		await handle(rpc(9, "tools/call", { name: "get_signals", arguments: { limit: 5 } }));
 
 		expect(calls).toEqual([
 			{ method: "getTree", args: [{ depth: 2, format: "text" }] },
-			{ method: "inspect", args: [2, {}], tab: "/settings" },
+			{ method: "inspect", args: [2, { format: "text" }], tab: "/settings" },
 			{ method: "getRenders", args: [{ since: 42, target: "TodoItem", format: "json" }] },
-			{ method: "whyDidRender", args: ["[data-testid=save]", { format: "text" }] },
+			{ method: "getProblems", args: [{ since: 3, component: 7, format: "text" }] },
 			{ method: "mark", args: [] },
-			{ method: "getLeaks", args: [{ format: "text" }] },
-			{ method: "getRemounts", args: [{ since: 3, format: "text" }] },
-			{ method: "inspect", args: ["Counter", { hooks: false }] },
+			{ method: "inspect", args: ["Counter", { hooks: false, format: "json" }] },
 			{ method: "getSignals", args: [{ limit: 5, format: "text" }] },
 		]);
 	});
@@ -408,17 +403,37 @@ describe("MCP diagnostics tools", () => {
 		expect(res.result.content[0].text).toMatch(/^The page did a full reload after the edit \(\/src\/main\.tsx\)/);
 	}, 10_000);
 
-	it("waits 10s by default and says when the dev server saw an edit the page didn't apply", async () => {
+	it("waits 5s by default and says when the dev server saw an edit the page didn't apply", async () => {
 		const { bridge, calls } = fakeBridge({
 			afterEdit: "No HMR update within 10.0s, and none since the last afterEdit, so the page still runs the code it had.\n\nErrors since the call:\n(none)",
 			tabs: [{ id: "1", url: "http://localhost:5173/", unapplied: { file: "src/Cart.tsx", at: Date.now() - 3000 } }],
 		});
 		const { handle } = createMcpServer({ bridge });
 		const res: any = await handle(rpc(1, "tools/call", { name: "after_edit", arguments: {} }));
-		expect(calls[0].args).toEqual([{ timeout: 10000, format: "text" }]);
+		expect(calls[0].args).toEqual([{ timeout: 5000, format: "text" }]);
 		const text: string = res.result.content[0].text;
 		expect(text.split("\n")[0]).toMatch(/The dev server saw src\/Cart\.tsx change 3s ago, but this page applied no update since: call reload once/);
 		expect(text).toContain("Errors since the call:");
+	});
+
+	it("waits briefly when no file changed since the last after_edit", async () => {
+		const tabs = [{ id: "1", url: "http://localhost:5173/", default: true, changes: 4 }];
+		const { bridge, calls } = fakeBridge({
+			afterEdit: "No HMR update within 1.5s, and none since the last afterEdit, so the page still runs the code it had.\n\nErrors since the call:\n(none)",
+			tabs,
+		});
+		const { handle } = createMcpServer({ bridge });
+		await handle(rpc(1, "tools/call", { name: "after_edit", arguments: {} }));
+		const res: any = await handle(rpc(2, "tools/call", { name: "after_edit", arguments: {} }));
+		expect(calls.map(c => c.args[0])).toEqual([
+			{ timeout: 5000, format: "text" },
+			{ timeout: 1500, format: "text" },
+		]);
+		expect(res.result.content[0].text.split("\n")[0]).toMatch(/No file changed on disk since the last after_edit: save the edit first\.$/);
+		// A save in between: the usual wait again.
+		tabs[0].changes = 5;
+		await handle(rpc(3, "tools/call", { name: "after_edit", arguments: {} }));
+		expect(calls[2].args[0]).toEqual({ timeout: 5000, format: "text" });
 	});
 
 	it("reloads through Vite's full-reload when the page doesn't answer", async () => {

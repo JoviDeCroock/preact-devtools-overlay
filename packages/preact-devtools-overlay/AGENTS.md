@@ -281,10 +281,25 @@ Or in `.mcp.json`:
 The tools map to the methods above and return text by default:
 `get_problems`, `get_errors`, `after_edit`, `interact`, `get_dom`,
 `get_network`, `get_console`, `reload`, `open_page`, `list_tabs`,
-`get_tree`, `find`, `inspect`, `why_did_render`, `get_renders`, `mark`,
-`get_signals`, `get_signal_updates`, `get_signal_graph`, `get_leaks`,
-`get_remounts`, `status` and `update`. Targets work the same, and `"#12"`
-is read as id 12.
+`get_tree`, `find`, `inspect`, `get_renders`, `mark`, `get_signals`,
+`get_signal_updates`, `get_signal_graph`, `status` and `update`. Targets
+work the same, and `"#12"` is read as id 12. `whyDidRender`, `getRemounts`
+and `getLeaks` have no tool of their own: `get_problems` with `component`
+returns that component's problems, its last renders and why, its remounts
+and its leaks.
+
+- `after_edit` and `interact` end with the page's other current problems
+  ("Whole page: …"), so a `get_problems` after them isn't needed.
+  `interact` also says which lists grew or shrank ("ul.notes: 3 → 2 items").
+- `after_edit` waits 5s for an update, 1.5s when no file changed on disk
+  since the previous call.
+- Render reasons: `mount`, `signal` (a signal it read changed), `hooks`
+  (a `useState`/`useReducer` value), `state` (class state), `props`,
+  `context`, `parent` (the parent re-rendered and passed equal props: a
+  candidate for `memo()`), `force` (`forceUpdate()`).
+- Errors cover render and effect errors, event handlers, uncaught errors,
+  unhandled rejections, failed `fetch()`es, `console.error`/`warn` and Vite
+  transform errors.
 
 - It finds the running dev server whose Vite root is its working directory,
   a parent or a subdirectory (the dev server leaves its URL and token in
@@ -298,8 +313,8 @@ is read as id 12.
   unless the project sets
   `preactDevtoolsOverlay({ agentBridge: { allowUpdate: true } })`.
 - "No browser tab is connected": nobody has the app open, or the page isn't
-  served by this dev server. A timeout means the tab is paused in the
-  debugger, frozen in the background, or still loading.
+  served by this dev server. A timeout says when the tab last checked in
+  and which edits it hasn't applied: reload once.
 
 Without MCP, POST `{ method, args, tab? }` to
 `/__preact-devtools-overlay/api` with `Authorization: Bearer <token>` (from

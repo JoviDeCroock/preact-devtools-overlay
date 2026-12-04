@@ -238,6 +238,89 @@ describe("agent diagnostics", () => {
 		).rejects.toThrow(/^Step 2 failed: No element matches "#nope" \(after: Typed "x" into/);
 	});
 
+	it("flags a signal created in render on the first render, and not ones kept in hooks or fields", async () => {
+		const { preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const shared = signals.signal("x", { name: "shared" });
+		function ClickCounter() {
+			const clicks = signals.signal(0, { name: "clicks" });
+			return h("button", { onClick: () => clicks.value++ }, clicks);
+		}
+		function Fine() {
+			const count = signals.useSignal(0);
+			const double = signals.useComputed(() => count.value * 2);
+			const store = hooks.useMemo(() => ({ items: { list: signals.signal([], { name: "storeList" }) } }), []);
+			const ref = hooks.useRef(signals.signal(1, { name: "inRef" }));
+			void store;
+			void ref;
+			return h("div", null, h("input", { value: shared }), double, h("p", { title: count }, count));
+		}
+		class Klass extends preact.Component {
+			total = signals.signal(0, { name: "total" });
+			render() {
+				return h("p", null, this.total);
+			}
+		}
+		const mark = api.mark();
+		preact.render(h("div", null, h(ClickCounter, null), h(Fine, null), h(Klass, null)), container);
+		await wait(20);
+		const leaks = (api.getLeaks() as any[]).filter(l => l.problem === "created-in-render");
+		expect(leaks.map(l => `${l.owner.name}: ${l.names.join(",")}`)).toEqual(["ClickCounter: clicks"]);
+		const problem = (api.getProblems({ since: mark }) as any[]).find(p => p.kind === "leak");
+		expect(problem.title).toBe("ClickCounter: 1 signal created in render and kept nowhere (a new one every render or mount)");
+		expect(problem.detail).toContain("Create it once: useSignal() or useComputed()");
+		preact.render(null, container);
+	});
+
+	it("shows one component's problems, renders, remounts and leaks; collapses list rows; reads lists", async () => {
+		const { preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const tick = signals.signal(0);
+		function Row({ n }: { n: number }) {
+			const [on] = hooks.useState(false);
+			return h("li", null, `${n}${on ? "!" : ""}`);
+		}
+		function Board() {
+			const [rows, setRows] = hooks.useState([1, 2, 3, 4, 5, 6, 7, 8]);
+			void tick.value;
+			const options = { dense: true };
+			hooks.useEffect(() => {}, [options]);
+			return h(
+				"div",
+				null,
+				h("button", { onClick: () => setRows(rows.slice(1)) }, "Drop"),
+				h("ul", { class: "rows" }, rows.map(n => h(Row, { key: n, n }))),
+			);
+		}
+		const mark = api.mark();
+		preact.render(h(Board, null), container);
+		const report = (await api.interact({ action: "click", target: "text=Drop" }, { format: "text" })) as string;
+		expect(report).toContain("\nLists: ul.rows: 8 → 7 items");
+		// The whole page, after what the action caused (other tests may have left problems behind).
+		expect(report).toMatch(/\nWhole page: (no other current problems\.|\d+ other current problems?, from before:\n- \[)/);
+		expect(report.slice(report.indexOf("Whole page:"))).not.toMatch(/\n {4}at /);
+		tick.value++;
+		await wait(20);
+
+		const focus = api.getProblems({ component: "Board", since: mark, format: "text" }) as string;
+		expect(focus).toMatch(/useEffect\[1\] in Board #\d+ re-ran \d+× because dep\[0\] is a new object/);
+		expect(focus).toMatch(/\nLast renders of Board, and why:\n/);
+		expect(focus).not.toContain("Row #");
+		const quiet = api.getProblems({ component: "Row", since: mark, format: "text" }) as string;
+		expect(quiet).toMatch(/^No problems involve Row\.\n\nLast renders of Row, and why:/);
+		expect(() => api.getProblems({ component: "Nope" })).toThrow('No component found for "Nope"');
+		const json = api.getProblems({ component: "Board" }) as any;
+		expect(Object.keys(json)).toEqual(["problems", "renders", "remounts", "leaks"]);
+
+		const tree = api.getTree({ root: "Board", format: "text" }) as string;
+		expect(tree).toMatch(/Row #\d+ \[key="2"\]\n\s+Row #\d+ \[key="3"\]\n\s+… 5 more Row rows \(#\d+ key="4" … #\d+ key="8"\): get_tree root=#id for one/);
+
+		const inspected = api.inspect("Board", { format: "text" }) as string;
+		expect(inspected).toMatch(/^Board #\d+ \(function\)/);
+		expect(inspected).toMatch(/\nhooks:\n  \[0\] useState: \[2,3,4,5,6,7,8\]/);
+		preact.render(null, container);
+	});
+
 	it("says which signals a remounting subtree creates on every mount", async () => {
 		const { preact, signals, api } = env;
 		const { h } = preact;
@@ -525,7 +608,7 @@ describe("agent diagnostics", () => {
 		for (const p of frequent) {
 			expect(p.severity).toBe("info");
 			// No cause known: why_did_render can still find what triggers it.
-			expect(p.next).toMatch(/^why_did_render /);
+			expect(p.next).toMatch(/^get_problems component=#\d+ for what triggers its renders$/);
 		}
 
 		const text = api.getProblems({ since: mark, format: "text" }) as string;
