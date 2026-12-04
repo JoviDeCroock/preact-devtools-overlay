@@ -10,7 +10,9 @@
 		"vite",
 		"vite-plugin",
 		"web-component",
-		"debugging"
+		"debugging",
+		"playwright",
+		"mcp"
 	],
 	"license": "MIT",
 	"homepage": "https://github.com/JoviDeCroock/preact-devtools-overlay#readme",
@@ -48,9 +50,14 @@
 			"types": "./dist/types/src/mcp.d.ts",
 			"import": "./dist/mcp.js"
 		},
+		"./playwright": {
+			"types": "./dist/types/src/playwright.d.ts",
+			"import": "./dist/playwright.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"bin": {
+		"preact-devtools-overlay": "./dist/cli-bin.js",
 		"preact-devtools-overlay-mcp": "./dist/mcp-cli.js"
 	},
 	"files": [
@@ -73,11 +80,15 @@
 		"magic-string": "^1.4.5"
 	},
 	"peerDependencies": {
+		"@playwright/test": ">=1.42.0",
 		"@preact/signals-core": ">=1.12.2",
 		"preact": "10.x || 11.x",
 		"vite": "^6.0.0 || ^7.0.0 || ^8.0.0"
 	},
 	"peerDependenciesMeta": {
+		"@playwright/test": {
+			"optional": true
+		},
 		"@preact/signals-core": {
 			"optional": true
 		},
@@ -86,6 +97,7 @@
 		}
 	},
 	"devDependencies": {
+		"@playwright/test": "^1.63.0",
 		"@preact/signals": "2.11.4",
 		"@types/node": "^26.6.6",
 		"errorstacks": "^2.4.2",
