@@ -61,8 +61,8 @@ preactDevtoolsOverlay({
 	// render reasons. What preset-vite's `devToolsEnabled` does. Default: true
 	hookNames: true,
 	// Enable the Signals panel via `@preact/signals-debug`.
-	// "auto" (default) enables it when `@preact/signals` or
-	// `@preact/signals-core` is installed.
+	// "auto" (default) enables it when the app depends on `@preact/signals`
+	// or `@preact/signals-core`.
 	signals: "auto",
 	// signals-debug logs every update to the console by default. Default: false
 	// "compact": one plain line per update instead, e.g. for agents reading
@@ -204,9 +204,10 @@ yourself (it must resolve to the same `@preact/signals-core` as your app):
 pnpm add -D @preact/signals-debug
 ```
 
-Then put this at the very top of your entry file:
+Put the setup in its own module:
 
 ```ts
+// devtools.ts
 // Must come first: installs window.__PREACT_DEVTOOLS__.
 import { configureSignalsDebug, trackSignals } from "preact-devtools-overlay/client";
 import "preact/debug";
@@ -215,9 +216,22 @@ import { setDebugOptions } from "@preact/signals-debug";
 import { Signal, computed, effect } from "@preact/signals";
 configureSignalsDebug(setDebugOptions, { consoleLogging: false });
 trackSignals(Signal, effect, computed); // signal inventory and leak checks (agent API)
-
-import "preact-devtools-overlay/auto"; // mounts the overlay UI
 ```
+
+and import it first in your entry file:
+
+```ts
+// main.tsx
+import "./devtools";
+import "preact-devtools-overlay/auto"; // mounts the overlay UI
+import { App } from "./app";
+```
+
+It has to be a separate module because `import` statements are hoisted: if
+the `configureSignalsDebug()` and `trackSignals()` calls sat in the entry
+file itself, they would only run after every imported module, including your
+app, had already been evaluated. Signals created at module scope would then
+be missing from the agent API's signal inventory.
 
 `configureSignalsDebug` turns off signals-debug's default console logging
 (every update is logged otherwise) and keeps the Signals panel's settings in
