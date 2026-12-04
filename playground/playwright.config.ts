@@ -27,7 +27,9 @@ export default defineConfig({
 			reuseExistingServer: !process.env.CI,
 		},
 		{
-			command: `vite --port ${DEVTOOLS_PORT} --strictPort`,
+			// Vite 8.4+ refuses a second dev server for the same project
+			// without --bypass-lock.
+			command: `vite --port ${DEVTOOLS_PORT} --strictPort --bypass-lock`,
 			port: DEVTOOLS_PORT,
 			env: { PDO_VITE_DEVTOOLS: "1" },
 			reuseExistingServer: !process.env.CI,
