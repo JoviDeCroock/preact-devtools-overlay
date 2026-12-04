@@ -99,7 +99,7 @@ export function relativeUrl(text: string, origin = typeof location !== "undefine
 	return out.replace(/\?(?:t|v|import|direct)=?[\w.&=-]*(?=:\d)/g, "");
 }
 
-function isLibraryFrame(frame: string): boolean {
+export function isLibraryFrame(frame: string): boolean {
 	// Vite's prebundled deps live in `<cacheDir>/deps/` (`node_modules/.vite` by default).
 	return /node_modules|(^|[\s(/])\.[\w-]+\/deps(_[\w-]+)?\/|@vite\/|preact-devtools-overlay|<anonymous>|native code/.test(frame);
 }

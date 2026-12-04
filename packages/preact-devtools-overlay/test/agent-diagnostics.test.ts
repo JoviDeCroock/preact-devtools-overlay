@@ -72,6 +72,8 @@ describe("agent diagnostics", () => {
 		expect(problems).toContain(
 			"The state is set by its own useEffect[1], which re-runs every render because options is a new object each render (same value).",
 		);
+		// The cause is stated: no why_did_render to send the agent to.
+		expect(problems).not.toContain("next:");
 
 		// Counts after a cursor exclude the repeats before it.
 		const later = api.mark();
@@ -175,9 +177,21 @@ describe("agent diagnostics", () => {
 			const report = (await api.interact({ action: "click", target: "text=Add" }, { format: "text" })) as string;
 			expect(report).toMatch(/^Clicked <button data-testid="add">/);
 			expect(report).toMatch(/Event handler error in "click" handler on <button data-testid="add"> in Add #\d+.*: Error: no price/);
+			// Listed once, with its stack, under Errors; not again under Problems.
+			expect(report.split("no price")).toHaveLength(2);
+			expect(report).toContain("Problems since:\nNo other problems (the error is listed above).");
 		} finally {
 			window.removeEventListener("error", onError);
 		}
+		// Library frames (Preact, jsdom) only on request.
+		const short = api.getErrors({ since: mark, format: "text" }) as string;
+		const full = api.getErrors({ since: mark, format: "text", libraryFrames: true }) as string;
+		expect(short).toMatch(/\(\d+ library frames? left out: get_errors with libraryFrames\)/);
+		expect(short).not.toContain("node_modules");
+		expect(full).toContain("node_modules");
+		const problem = (api.getProblems({ since: mark }) as any[]).find(p => p.kind === "error");
+		expect(problem).not.toHaveProperty("next");
+		expect(problem.detail).not.toContain("node_modules");
 		const errors = api.getErrors({ since: mark }) as any[];
 		expect(errors[0]).toMatchObject({ kind: "event-handler", event: "click", component: { name: "Add" } });
 	});
@@ -459,6 +473,10 @@ describe("agent diagnostics", () => {
 		preact.render(null, container);
 		const leaks = api.getLeaks({ format: "text" }) as string;
 		expect(leaks).toContain("Stats: 1 effect still running after it unmounted, created in its useEffect/useLayoutEffect.");
+		// The fix is in the problem itself: no get_leaks round trip.
+		const problem = (api.getProblems() as any[]).find(p => p.kind === "leak" && p.target.name === "Stats");
+		expect(problem.detail).toContain("Return the dispose function from that effect");
+		expect(problem).not.toHaveProperty("next");
 	});
 
 	it("doesn't leave signal subscriptions behind when inspecting hooks", async () => {
@@ -504,7 +522,11 @@ describe("agent diagnostics", () => {
 		expect(problems.filter(p => p.kind === "render-loop")).toEqual([]);
 		const frequent = problems.filter(p => p.kind === "frequent-renders");
 		expect(frequent.map(p => p.target.name).sort()).toEqual(["Clock", "Meter"]);
-		for (const p of frequent) expect(p.severity).toBe("info");
+		for (const p of frequent) {
+			expect(p.severity).toBe("info");
+			// No cause known: why_did_render can still find what triggers it.
+			expect(p.next).toMatch(/^why_did_render /);
+		}
 
 		const text = api.getProblems({ since: mark, format: "text" }) as string;
 		expect(text).not.toContain("Render loop");

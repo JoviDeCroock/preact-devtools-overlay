@@ -213,15 +213,21 @@ export const TOOLS: ToolDef[] = [
 		name: "get_errors",
 		title: "Errors and warnings",
 		description:
-			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, failed fetch() requests and unparsable JSON responses, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code (source-mapped). Identical repeats are collapsed (×N).",
+			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, failed fetch() requests and unparsable JSON responses, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code (source-mapped) and the app's own stack frames; library frames (Preact, node_modules) are left out unless libraryFrames is true. Identical repeats are collapsed (×N).",
 		inputSchema: schema({
 			since: SINCE,
 			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
+			libraryFrames: { type: "boolean", description: "Also show stack frames in libraries (node_modules, Vite's prebundled deps). Default false." },
 			format: FORMAT,
 		}),
 		readOnly: true,
 		run: (a, b) =>
-			callApi(b, "getErrors", [opts({ since: int(a.since, "since"), last: int(a.last, "last"), format: format(a) })], a.tab),
+			callApi(
+				b,
+				"getErrors",
+				[opts({ since: int(a.since, "since"), last: int(a.last, "last"), libraryFrames: bool(a.libraryFrames, "libraryFrames"), format: format(a) })],
+				a.tab,
+			),
 	},
 	{
 		name: "after_edit",

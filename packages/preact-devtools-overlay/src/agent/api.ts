@@ -5,7 +5,7 @@
  */
 import type { ComponentTree, TreeNode } from "./tree.js";
 import type { Change, RenderLogEntry } from "./render-types.js";
-import type { ConsoleEntry, ErrorEntry, HmrEvent, HmrResult, NetworkEntry } from "./errors.js";
+import { isLibraryFrame, type ConsoleEntry, type ErrorEntry, type HmrEvent, type HmrResult, type NetworkEntry } from "./errors.js";
 import { performInteraction, readTargets, snapshotDom, type Interaction } from "./interact.js";
 import type { RingBuffer } from "./ring-buffer.js";
 import type { SignalsStore, SignalUpdate } from "./signals.js";
@@ -117,21 +117,23 @@ const HELP = `preact-devtools-overlay agent API (window.__PREACT_DEVTOOLS_OVERLA
 Start here
   getProblems({ since?, format? })        ranked problems: errors, render loops, effects re-running
                                           on unstable dependencies, index/duplicate keys, remounts, leaks,
-                                          slow renders. Each says what to look at next.
-  getErrors({ since?, last?, format? })   render/effect/event handler errors, uncaught errors and
+                                          slow renders. Each says what to look at next, when that adds something.
+  getErrors({ since?, last?, libraryFrames?, format? })
+                                          render/effect/event handler errors, uncaught errors and
                                           rejections, console.error/warn, Vite errors, with the
-                                          component, owner path and source location
+                                          component, owner path, source location and app frames
   afterEdit({ timeout? })                 waits for the next HMR update (after you save a file),
                                           then reports errors, renders and problems since
   getDom({ selector?, limit? })           headings and interactive elements with text, state, a selector
                                           for interact and the component that rendered them
   getNetwork({ since?, last?, format? })  fetch() requests: status, content type, the calling line
   getConsole({ since?, last?, level?, format? })  console output (log/info/debug/warn/error)
-  interact(action | actions[])            plays the user, then reports what it caused. Actions:
+  interact(action | actions[], { read? })  plays the user, then reports what it caused. Actions:
                                           { action: "click", target }, { action: "type", target, text },
                                           { action: "press", key, target? }, { action: "select",
                                           target, value }, { action: "check", target, checked? };
-                                          target: CSS selector, "text=Save" or "label=Email"
+                                          target: CSS selector, "text=Save" or "label=Email".
+                                          read: targets whose text/value it reports afterwards
 
 Targets: a devtools id (number), a DOM element inside the component, a component
 name ("TodoItem", must start with an uppercase letter) or a CSS selector
@@ -611,7 +613,17 @@ export function createAgentApi(deps: AgentApiDeps) {
 		vite: "Vite error",
 	};
 
-	function errorText(r: ReturnType<typeof errorToJson>): string {
+	/** Stack frames below the source line: the app's own (up to 3), and how many library frames were left out. */
+	function stackFrames(r: { stack?: string; source?: string }, libraryFrames = false): string[] {
+		if (!r.stack) return [];
+		const frames = r.stack.split("\n").filter(f => !r.source || !f.includes(r.source));
+		if (libraryFrames) return frames;
+		const app = frames.filter(f => !isLibraryFrame(f)).slice(0, 3);
+		const hidden = frames.filter(f => isLibraryFrame(f)).length;
+		return hidden ? [...app, `(${hidden} library frame${hidden === 1 ? "" : "s"} left out: get_errors with libraryFrames)`] : app;
+	}
+
+	function errorText(r: ReturnType<typeof errorToJson>, libraryFrames = false): string {
 		let where = "";
 		if (r.event) where += ` in "${r.event}" handler${r.element ? ` on ${r.element}` : ""}`;
 		if (r.component) {
@@ -623,20 +635,17 @@ export function createAgentApi(deps: AgentApiDeps) {
 		const lines = [`[${r.seq}] ${ERROR_LABEL[r.kind]}${where}${count}: ${r.message}${handled}`];
 		if (r.source) lines.push(`    at ${r.source}`);
 		if (r.frame) lines.push(...r.frame.split("\n").slice(0, 8).map(l => `    | ${l}`));
-		if (r.stack) {
-			const frames = r.stack.split("\n").filter(f => !r.source || !f.includes(r.source)).slice(0, 3);
-			lines.push(...frames.map(f => `    ${f}`));
-		}
+		lines.push(...stackFrames(r, libraryFrames).map(f => `    ${f}`));
 		return lines.join("\n");
 	}
 
-	function getErrors(opts: { since?: number; last?: number; format?: Format } = {}) {
+	function getErrors(opts: { since?: number; last?: number; format?: Format; libraryFrames?: boolean } = {}) {
 		const last = opts.last ?? (opts.since === undefined ? 50 : undefined);
 		let rows = (deps.errors?.read({ since: opts.since }) ?? []).map(({ seq, value }) => errorToJson(seq, value, opts.since));
 		if (last !== undefined && rows.length > last) rows = rows.slice(rows.length - last);
 		if (opts.format === "text") {
 			if (!deps.errors) return "(error capture is off)";
-			return rows.length ? rows.map(errorText).join("\n") : "(no errors or warnings recorded)";
+			return rows.length ? rows.map(r => errorText(r, opts.libraryFrames)).join("\n") : "(no errors or warnings recorded)";
 		}
 		return rows;
 	}
@@ -682,7 +691,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return out;
 	}
 
-	function getProblems(opts: { since?: number; format?: Format } = {}) {
+	/** `omitErrors`: leave errors out of the text, for reports that list them already. */
+	function getProblems(opts: { since?: number; format?: Format; omitErrors?: boolean } = {}) {
 		const problems: Problem[] = [];
 		const since = opts.since;
 		const now = performance.now();
@@ -715,22 +725,11 @@ export function createAgentApi(deps: AgentApiDeps) {
 				severity,
 				title: errorText({ ...row, count: count > 1 ? count : undefined, stack: undefined, frame: undefined }).replace(/^\[\d+\] /, ""),
 				...(row.stack || row.frame
-					? {
-							detail: [
-								row.frame,
-								row.stack
-									?.split("\n")
-									.filter(f => !row.source || !f.includes(row.source))
-									.join("\n"),
-							]
-								.filter(Boolean)
-								.join("\n"),
-						}
+					? { detail: [row.frame, ...stackFrames(row)].filter(Boolean).join("\n") }
 					: {}),
 				...(row.component ? { target: target(row.component.id, row.component.name) } : {}),
 				count,
 				seq: row.seq,
-				next: "get_errors for the stack" + (row.component ? `, inspect ${row.component.name}` : ""),
 			});
 		}
 
@@ -788,7 +787,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 				target: target(r.id, r.name),
 				count: r.repeat,
 				seq: r.seq,
-				next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}`,
+				// With a cause, the detail already says what why_did_render would.
+				...(loop ? {} : { next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}` }),
 			});
 		}
 
@@ -814,7 +814,6 @@ export function createAgentApi(deps: AgentApiDeps) {
 				target: target(r.id, r.name),
 				count,
 				seq: r.seq,
-				next: `why_did_render ${r.id !== null ? `#${r.id}` : r.name}`,
 			});
 		}
 
@@ -842,7 +841,6 @@ export function createAgentApi(deps: AgentApiDeps) {
 				target: target(r.id, r.name),
 				count,
 				seq: r.seq,
-				next: `inspect ${r.id !== null ? `#${r.id}` : r.name}`,
 			});
 		}
 
@@ -924,20 +922,16 @@ export function createAgentApi(deps: AgentApiDeps) {
 						leak.problem === "outlived-component"
 							? `${leak.owner.name}${leak.instances ? ` (${leak.instances} unmounted instances)` : ""}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} still running after it unmounted${leak.inEffect ? " (created in its useEffect, never disposed)" : ""}`
 							: `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created on re-renders`,
-					...(leak.names.length || old
-						? {
-								detail: [
-									leak.names.length ? `Names: ${leak.names.join(", ")}` : "",
-									old ? "All created before the latest code change; leaked effects keep running until the page reloads." : "",
-								]
-									.filter(Boolean)
-									.join(" "),
-							}
-						: {}),
+					detail: [
+						leak.names.length ? `Names: ${leak.names.join(", ")}.` : "",
+						leakFix(leak),
+						old ? "All created before the latest code change; leaked effects keep running until the page reloads." : "",
+					]
+						.filter(Boolean)
+						.join(" "),
 					target: target(leak.owner.id, leak.owner.name),
 					count: leak.count,
 					seq: 0,
-					next: "get_leaks",
 				});
 			}
 		}
@@ -1029,6 +1023,13 @@ export function createAgentApi(deps: AgentApiDeps) {
 		);
 
 		if (opts.format === "text") {
+			const errorCount = problems.filter(p => p.kind === "error").length;
+			if (opts.omitErrors && errorCount) {
+				const rest = problems.filter(p => p.kind !== "error");
+				problems.length = 0;
+				problems.push(...rest);
+				if (!rest.length) return `No other problems (the error${errorCount === 1 ? " is" : "s are"} listed above).`;
+			}
 			if (!problems.length) {
 				const n = rows.reduce((sum, r) => sum + (r.repeat ?? 1), 0);
 				return `No problems found (${n} renders${since !== undefined ? ` since ${since}` : ""}, no errors).`;
@@ -1120,8 +1121,16 @@ export function createAgentApi(deps: AgentApiDeps) {
 				renders: getRenders({ since, format: "summary" }) as string,
 			};
 		}
-		const errors = getErrors({ since, format: "text" }) as string;
-		const problems = getProblems({ since, format: "text" }) as string;
+		// Each error once, with its stack: the problems below leave them out.
+		const rows = (getErrors({ since }) as Array<ReturnType<typeof errorToJson>>).filter(
+			r => !(deps.duplicateKeys && r.kind === "console.error" && DUPLICATE_KEY_WARNING.test(r.message)),
+		);
+		const errors = !deps.errors
+			? "(error capture is off)"
+			: rows.length
+				? rows.map(r => errorText(r)).join("\n")
+				: "(no errors or warnings recorded)";
+		const problems = getProblems({ since, format: "text", omitErrors: true }) as string;
 		return [
 			head,
 			`\nErrors since ${from}${from.startsWith("cursor") ? "" : ` (cursor ${since})`}:\n${errors}`,
@@ -1462,6 +1471,14 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return list;
 	}
 
+	function leakFix(l: { problem: string; inEffect?: boolean }): string {
+		return l.problem === "outlived-component"
+			? l.inEffect
+				? "Return the dispose function from that effect (useEffect(() => effect(...), [])), or use useSignalEffect()."
+				: "Dispose it in a cleanup, or use useSignalEffect()."
+			: "Create it once: useSignal(), useComputed(), useSignalEffect() or useMemo().";
+	}
+
 	function getLeaks(opts: { format?: Format } = {}) {
 		type Leak = {
 			problem: "outlived-component" | "created-on-rerender";
@@ -1568,10 +1585,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 					const what = `${l.count} ${l.kind}${l.count === 1 ? "" : "s"}${l.names.length ? ` (${l.names.join(", ")})` : ""}`;
 					const who = `${l.owner.name}${l.owner.id !== null ? ` #${l.owner.id}` : ""}${l.instances ? ` (${l.instances} unmounted instances)` : ""}`;
 					return l.problem === "outlived-component"
-						? l.inEffect
-							? `${who}: ${what} still running after it unmounted, created in its useEffect/useLayoutEffect. Return the dispose function from that effect (useEffect(() => effect(...), [])), or use useSignalEffect().`
-							: `${who}: ${what} still running after it unmounted. Dispose it in a cleanup, or use useSignalEffect().`
-						: `${who}: ${what} alive, created during ${l.rerenders!.creating} of its ${l.rerenders!.total} re-renders. Create it once: useSignal(), useComputed(), useSignalEffect() or useMemo().`;
+						? `${who}: ${what} still running after it unmounted${l.inEffect ? ", created in its useEffect/useLayoutEffect" : ""}. ${leakFix(l)}`
+						: `${who}: ${what} alive, created during ${l.rerenders!.creating} of its ${l.rerenders!.total} re-renders. ${leakFix(l)}`;
 				})
 				.join("\n");
 		}
