@@ -57,7 +57,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}) {
 		return { url: url.replace(/\/+$/, ""), token, file: found?.file ?? null };
 	}
 
-	async function request(pathname: string, init: { method: string; body?: unknown }): Promise<any> {
+	async function request(
+		pathname: string,
+		init: { method: string; body?: unknown; timeout?: number },
+	): Promise<any> {
+		const ms = init.timeout ?? timeout;
 		const { url, token, file } = target();
 		let res: Response;
 		try {
@@ -68,12 +72,12 @@ export function createBridgeClient(options: BridgeClientOptions = {}) {
 					...(init.body !== undefined ? { "content-type": "application/json" } : {}),
 				},
 				body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-				signal: AbortSignal.timeout(timeout),
+				signal: AbortSignal.timeout(ms),
 			});
 		} catch (err) {
 			const cause = (err as { cause?: { code?: string } })?.cause?.code;
 			if ((err as Error)?.name === "TimeoutError") {
-				throw new BridgeError(`The dev server at ${url} didn't answer within ${timeout}ms.`);
+				throw new BridgeError(`The dev server at ${url} didn't answer within ${ms}ms.`);
 			}
 			throw new BridgeError(
 				`Could not reach the dev server at ${url}${cause ? ` (${cause})` : ""}.` +
@@ -95,8 +99,18 @@ export function createBridgeClient(options: BridgeClientOptions = {}) {
 
 	return {
 		/** Calls `window.__PREACT_DEVTOOLS_OVERLAY__.api[method](...args)` in a tab. */
-		async call(method: BridgeMethod, args: unknown[] = [], tab?: string): Promise<{ result: unknown; tab: TabSummary }> {
-			const body = await request(API_PATH, { method: "POST", body: { method, args, ...(tab ? { tab } : {}) } });
+		/** `timeout`: how long the page may take (ms), for calls that wait (afterEdit). */
+		async call(
+			method: BridgeMethod,
+			args: unknown[] = [],
+			tab?: string,
+			callOptions: { timeout?: number } = {},
+		): Promise<{ result: unknown; tab: TabSummary }> {
+			const body = await request(API_PATH, {
+				method: "POST",
+				body: { method, args, ...(tab ? { tab } : {}), ...(callOptions.timeout ? { timeout: callOptions.timeout } : {}) },
+				...(callOptions.timeout ? { timeout: callOptions.timeout + 5000 } : {}),
+			});
 			return { result: body.result, tab: body.tab };
 		},
 		async tabs(): Promise<TabInfo[]> {

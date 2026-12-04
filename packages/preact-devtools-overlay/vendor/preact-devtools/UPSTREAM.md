@@ -2,7 +2,7 @@
 # Vendored from https://github.com/preactjs/preact-devtools.git
 
 - ref: `3cbf0c31b4279bc777b6742bb2d040ec983350a0`
-- patches: none
+- patches: `patches/preact-devtools/0001-local.patch`
 
 Do not edit files in this directory directly. Change the patches in `patches/preact-devtools`
 and run `pnpm sync-upstream preact-devtools` instead.

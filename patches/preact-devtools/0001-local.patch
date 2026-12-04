@@ -1,0 +1,48 @@
+diff --git a/src/adapter/shared/hooks.ts b/src/adapter/shared/hooks.ts
+index 5c6ff1d..49f1625 100644
+--- a/src/adapter/shared/hooks.ts
++++ b/src/adapter/shared/hooks.ts
+@@ -284,6 +284,7 @@ export function inspectHooks<T extends SharedVNode>(
+ 
+ 	let pendingValues: unknown[] | null = null;
+ 	let statefulHooks: HookState[] | null = null;
++	let dummy: any = null;
+ 	try {
+ 		// Call render on a dummy component, so that any possible
+ 		// state changes or effect are not written to our original
+@@ -296,13 +297,17 @@ export function inspectHooks<T extends SharedVNode>(
+ 			pendingValues = statefulHooks.map(s => helpers.getPendingHookValue(s));
+ 		}
+ 
+-		const dummy = {
++		dummy = {
+ 			props: c.props,
+ 			context: c.context,
+ 			state: {},
+ 			__hooks: hooks,
+ 			__H: hooks,
+ 			__v: null as any,
++			// @preact/signals subscribes the rendering component to the signals
++			// it reads; a signal change must not update (or crash on) the dummy.
++			setState() {},
++			forceUpdate() {},
+ 		};
+ 
+ 		// Force preact to reset internal hooks index
+@@ -359,6 +364,16 @@ export function inspectHooks<T extends SharedVNode>(
+ 			}
+ 		}
+ 		(options as any)._skipEffects = (options as any).__s = false;
++
++		// Drop the subscriptions @preact/signals made for the dummy render
++		// (its `_updater`, mangled `__$u`; `_dispose`, mangled `d`).
++		const updater = dummy && (dummy.__$u ?? dummy._updater);
++		try {
++			if (updater && typeof updater.d === "function") updater.d();
++			else if (updater && typeof updater._dispose === "function") updater._dispose();
++		} catch (error) {
++			// Ignore errors
++		}
+ 	}
+ 
+ 	const parsed = hookLog.length

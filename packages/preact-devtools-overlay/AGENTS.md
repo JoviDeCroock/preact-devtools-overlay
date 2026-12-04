@@ -35,6 +35,65 @@ Things to know before you start:
   `0`, Preact hasn't attached: `preact/debug` was not loaded, or loaded too
   late.
 
+## Start here
+
+Debugging a bug report? This loop covers most of it:
+
+1. **`getProblems({ format: "text" })`**: what's wrong, most severe first.
+   Errors (render, effect, event handler, uncaught, rejected promises,
+   `console.error`, failed `fetch`, Vite errors), render loops,
+   effects that re-run because a dependency is a new object or function
+   every render, lists keyed by index, remounts, leaked effects and slow
+   renders. Each problem says where to look and what to call next.
+
+   ```txt
+   2 problems, most severe first:
+   [error] Render loop: Results #12 rendered 240× (commits 3–243 in 1.2s)
+     The state is set by its own useEffect[1], which re-runs every render because options is a new object each render (same value).
+   [warning] Row is keyed by its index and keeps its local state when the list changes (1 item affected)
+     Row #31 (key 0): label: "apple" → "cherry"
+   ```
+
+2. **`getErrors({ format: "text" })`** for the full error list: the
+   component, its owner path, the source line (source-mapped, relative to
+   the project), and a stack without library frames.
+3. **`getDom({ format: "text" })`, then `interact()`** to reproduce what the
+   user did. `getDom` lists headings and interactive elements with their
+   text, state, the component that rendered them and a target for
+   `interact`:
+
+   ```txt
+   input type=text value="hi" placeholder="New note" → [data-testid="draft"]  (Toolbar #8)
+   button "×" aria-label="Delete note 1" → [aria-label="Delete note 1"]  (NoteItem #14)
+   … 2 more like the line above
+   ```
+
+   ```js
+   await api.interact([
+   	{ action: "type", target: "label=Email", text: "a@b.c" },
+   	{ action: "click", target: "text=Save" },
+   ]);
+   // Typed "a@b.c" into <input …>, clicked <button …>, then a report of the
+   // renders, errors and problems that caused
+   ```
+
+   Targets are CSS selectors, `text=Save` (the innermost element with that
+   text) or `label=Email` (the control with that label). `interact` fires
+   real DOM events (pointer, mouse, keyboard, input), one task per typed
+   character, so each keystroke renders on its own as it does for a user.
+4. **Fix the code, save, then `afterEdit()`.** It reports the errors,
+   renders and problems since the HMR update. An update that landed before
+   the call counts (every update since the previous `afterEdit()`, within a
+   minute); without one it waits for the next. Problems from before the
+   update, such as a render loop that stopped once the new code ran, are
+   listed separately as possibly fixed. A Vite compile error and a full
+   reload (state reset) are reported as such.
+
+`getNetwork()` lists `fetch()` requests (status, content type, the line that
+made it; a JSON parse error on an HTML response points here).
+`getConsole({ level })` lists console output. `getRenders({ format: "summary" })`
+gives one line per component instead of one per render.
+
 ## Recipes
 
 ### Dump the component tree
@@ -90,6 +149,15 @@ await page.evaluate(
 // [21] commit 4: TodoItem #1943 parent 0ms
 ```
 
+Lines also say which effects ran and why, and what set the state:
+
+```txt
+[40] commit 7: Results #12 hooks (data) 0.2ms ×240 (commits 7–246 in 1.2s, identical) ← set by its own useEffect[1]; ran useEffect[1] (deps changed: options: new object, same value)
+```
+
+Identical renders of one component collapse into one line with `×N`.
+`— HMR update: src/app.tsx —` lines mark where an edit was applied.
+
 The reasons are:
 
 | Reason | Meaning |
@@ -125,7 +193,7 @@ await page.evaluate(() => __PREACT_DEVTOOLS_OVERLAY__.api.getRemounts({ format: 
 await page.evaluate(() => __PREACT_DEVTOOLS_OVERLAY__.api.getSignals({ format: "text" }));
 // todos = [{"id":1,"text":"Inspect a component","done":true},…] (signal, 1 updates, 4 subscribers, read by App #1938)
 // remaining = 0 (computed, 1 updates, 1 subscribers)
-// (anonymous signal) = 0 (signal, 0 updates, 2 subscribers, created by SignalCounter #1940)
+// count = 0 (signal, 0 updates, 2 subscribers, created by SignalCounter #1940)
 ```
 
 This lists every signal and computed created since page load, including ones
@@ -135,8 +203,10 @@ never makes a computed run.
 
 `getSignalUpdates({ since, format: "text" })` shows what changed and in which
 order. `getSignalGraph()` returns `{ nodes, links }`, including the
-components that read each signal. Give signals a name
-(`signal(value, { name: "todos" })`) so they're easy to find. Signal data
+components that read each signal. The Vite plugin names signals after the
+variable they're assigned to (`signalNames`); signals created without one
+(e.g. `list.push(signal(0))`) show as `(anonymous signal)`, so give those a
+name yourself (`signal(value, { name: "todos" })`). Signal data
 needs `@preact/signals-debug`, which the Vite plugin adds when the project
 uses signals.
 
@@ -148,9 +218,9 @@ await page.evaluate(() => __PREACT_DEVTOOLS_OVERLAY__.api.getLeaks({ format: "te
 // Chart #52: 12 computeds alive, created during 12 of its 12 re-renders. Create it once: useSignal(), useComputed(), useSignalEffect() or useMemo().
 ```
 
-This only knows about effects and signals that a component creates while it
-renders. Effects created later, e.g. in a `useEffect` callback, have no
-owner. A component is reported for creating on re-render only when it did so
+Effects created in a component's `useEffect`/`useLayoutEffect` callback
+count as that component's ("created in its useEffect/useLayoutEffect").
+Effects created anywhere else have no owner. A component is reported for creating on re-render only when it did so
 on at least two re-renders and on more than half of them, so a `useMemo`
 whose dependencies changed now and then doesn't count, and neither does one
 the component keeps in a hook (`useMemo`, `useRef`, `useState`). Each
@@ -171,8 +241,11 @@ await page.evaluate(() => {
 ## Without a browser: the MCP server
 
 If you can't drive a browser, use the `preact-devtools-overlay-mcp` MCP
-server. The page still has to be open somewhere (ask the user to open it);
-the Vite dev server relays each call to that tab.
+server. The page has to be open somewhere: ask the user to open it, or call
+`open_page`, which opens it in a headless Chromium when the project has
+Playwright. The Vite dev server relays each call to that tab.
+`npx preact-devtools-overlay init` registers the server for Claude Code,
+Cursor and VS Code.
 
 ```sh
 claude mcp add preact-devtools -- npx preact-devtools-overlay-mcp
@@ -184,11 +257,13 @@ Or in `.mcp.json`:
 { "mcpServers": { "preact-devtools": { "command": "npx", "args": ["preact-devtools-overlay-mcp"] } } }
 ```
 
-The tools map to the methods above and return text by default: `get_tree`,
-`find`, `inspect`, `why_did_render`, `get_renders`, `mark`, `get_signals`,
-`get_signal_updates`, `get_signal_graph`, `get_leaks`, `get_remounts`,
-`status`, `list_tabs`. Targets
-work the same, and `"#12"` is read as id 12.
+The tools map to the methods above and return text by default:
+`get_problems`, `get_errors`, `after_edit`, `interact`, `get_dom`,
+`get_network`, `get_console`, `reload`, `open_page`, `list_tabs`,
+`get_tree`, `find`, `inspect`, `why_did_render`, `get_renders`, `mark`,
+`get_signals`, `get_signal_updates`, `get_signal_graph`, `get_leaks`,
+`get_remounts`, `status` and `update`. Targets work the same, and `"#12"`
+is read as id 12.
 
 - It finds the running dev server whose Vite root is its working directory,
   a parent or a subdirectory (the dev server leaves its URL and token in
@@ -198,7 +273,8 @@ work the same, and `"#12"` is read as id 12.
   Pass `tab` (an id from `list_tabs`, or part of the URL) to pick one.
 - To see what an interaction caused: `mark`, have the user (or an HMR
   update) do it, then `get_renders` with `since`.
-- `update` is refused unless the project sets
+- `update`, `interact` and `reload` change the page, so they're refused
+  unless the project sets
   `preactDevtoolsOverlay({ agentBridge: { allowUpdate: true } })`.
 - "No browser tab is connected": nobody has the app open, or the page isn't
   served by this dev server. A timeout means the tab is paused in the

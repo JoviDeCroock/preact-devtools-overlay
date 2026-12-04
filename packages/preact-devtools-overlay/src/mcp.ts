@@ -12,6 +12,7 @@
  */
 import { createBridgeClient, type BridgeClient, type BridgeClientOptions } from "./bridge/client.js";
 import type { BridgeMethod, TabInfo } from "./bridge/protocol.js";
+import { createPageOpener } from "./browser.js";
 
 /** Where the dev server keeps its URL and token, for scripts that call the bridge directly. */
 export { findServerInfo, serverInfoPath } from "./bridge/info.js";
@@ -60,8 +61,48 @@ interface ToolDef {
 	description: string;
 	inputSchema: Record<string, unknown>;
 	readOnly?: boolean;
-	run(args: Record<string, unknown>, bridge: ToolBridge): Promise<string>;
+	run(args: Record<string, unknown>, bridge: ToolBridge, context: ToolContext): Promise<string>;
 }
+
+/** What tools may need beyond the bridge. */
+export interface ToolContext {
+	/** Opens the app in a headless browser (needs Playwright in the project). */
+	openPage?(options: { url?: string; headed?: boolean }): Promise<string>;
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+/** A full reload drops the tab mid-call: wait for it to come back. */
+async function waitForTab(bridge: ToolBridge, ms: number): Promise<boolean> {
+	const end = Date.now() + ms;
+	while (Date.now() < end) {
+		try {
+			if ((await bridge.tabs()).length) return true;
+		} catch {
+			// The dev server may be restarting.
+		}
+		await sleep(250);
+	}
+	return false;
+}
+
+const INTERACTION = {
+	type: "object",
+	properties: {
+		action: { type: "string", enum: ["click", "type", "press", "select", "check"] },
+		target: {
+			type: "string",
+			description: 'CSS selector ("[data-testid=save]", "#email"), text=… to match visible text ("text=Save") or label=… for a form field by its label ("label=Show stats"). get_dom lists elements with a selector for each. Optional for press (defaults to the focused element).',
+		},
+		text: { type: "string", description: "type: the text, typed one character at a time (replaces the current value unless replace is false)." },
+		replace: { type: "boolean" },
+		key: { type: "string", description: 'press: a key name ("Enter", "Escape", "ArrowDown", "a").' },
+		value: { type: "string", description: "select: the option value." },
+		checked: { type: "boolean", description: "check: true (default) or false." },
+	},
+	required: ["action"],
+	additionalProperties: false,
+} as const;
 
 const TAB = {
 	type: "string",
@@ -154,6 +195,172 @@ async function callApi(
 
 export const TOOLS: ToolDef[] = [
 	{
+		name: "get_problems",
+		title: "Problems (start here)",
+		description:
+			"Start here. Ranked list of what is wrong in the running app, most severe first: errors (render, effect, event handler, uncaught, unhandled rejections, console.error/warn, Vite transform errors), render loops (with the effect and dependency that cause them), effects re-running because a dependency is a new object every render, lists keyed by index that keep stale state, components remounting, signal/effect leaks and slow renders. Each problem names the component and what to call next. Pass `since` (from mark) to only see what happened after that point.",
+		inputSchema: schema({ since: SINCE, format: FORMAT }),
+		readOnly: true,
+		run: (a, b) => callApi(b, "getProblems", [opts({ since: int(a.since, "since"), format: format(a) })], a.tab),
+	},
+	{
+		name: "get_errors",
+		title: "Errors and warnings",
+		description:
+			"Errors and warnings recorded since page load (last 200), oldest first: render errors and effect/lifecycle errors (with the component and its owner path), errors thrown by event handlers (with the event, element and component), uncaught errors, unhandled promise rejections, failed fetch() requests and unparsable JSON responses, console.error/console.warn (preact/debug warnings land here) and Vite errors (failed transforms, with the code frame). Each has the source location in the app's code (source-mapped). Identical repeats are collapsed (×N).",
+		inputSchema: schema({
+			since: SINCE,
+			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		run: (a, b) =>
+			callApi(b, "getErrors", [opts({ since: int(a.since, "since"), last: int(a.last, "last"), format: format(a) })], a.tab),
+	},
+	{
+		name: "after_edit",
+		title: "Check an edit",
+		description:
+			"Call after saving a source file to verify the edit: reports the errors, renders (one line per component) and problems from the HMR update on. Updates that already landed since the last after_edit count (so saving first, then calling, is fine; several saves are reported together); otherwise it waits up to `timeout` ms for one. Also reports a Vite compile error, and a full page reload (state was reset).",
+		inputSchema: schema({
+			timeout: { type: "integer", minimum: 1000, maximum: 120000, description: "How long to wait for an HMR update when none landed yet, in ms. Default 30000." },
+			since: { type: "integer", description: "Report the updates after this cursor (from mark) instead of those since the last after_edit." },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		async run(a, b) {
+			const timeout = int(a.timeout, "timeout") ?? 30_000;
+			const since = int(a.since, "since");
+			const tab = str(a.tab, "tab");
+			const args = opts({ timeout, since, format: format(a) });
+			try {
+				const { result } = await b.call("afterEdit", [args], tab, { timeout: timeout + 15_000 });
+				return render(result);
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (!/closed before it answered/.test(message)) throw err;
+				// The page reloaded (an edit HMR couldn't apply). The new page
+				// knows it reloaded, so afterEdit there reports it right away.
+				if (!(await waitForTab(b, 15_000))) {
+					return "The page reloaded after the edit and hasn't come back within 15s. Check the dev server output, then call status.";
+				}
+				const { result } = await b.call("afterEdit", [opts({ timeout: 5000, format: format(a) })], tab, { timeout: 20_000 });
+				return render(result);
+			}
+		},
+	},
+	{
+		name: "interact",
+		title: "Click, type, press keys",
+		description:
+			'Play the user in the connected tab: click, type into a field, press a key, pick a select option, toggle a checkbox. Several steps run in order. Afterwards it reports what that caused: errors, renders (one line per component) and problems. Example: steps [{ "action": "type", "target": "[data-testid=search]", "text": "boom" }, { "action": "click", "target": "text=Save" }]. Changes app state, so the dev server rejects it unless the Vite plugin is configured with agentBridge: { allowUpdate: true }.',
+		inputSchema: schema(
+			{
+				steps: { type: "array", items: INTERACTION, minItems: 1, description: "Interactions, run in order." },
+				format: FORMAT,
+			},
+			["steps"],
+		),
+		readOnly: false,
+		async run(a, b) {
+			if (!Array.isArray(a.steps) || !a.steps.length) throw new Error("steps must be a non-empty array");
+			const { result } = await b.call("interact", [a.steps, opts({ format: format(a) })], str(a.tab, "tab"), {
+				timeout: 30_000,
+			});
+			return render(result);
+		},
+	},
+	{
+		name: "get_dom",
+		title: "Page elements",
+		description:
+			"What's on the page, for interact: headings and interactive elements (buttons, links, inputs, selects), one line each with their text, value/state, a selector to use with interact, and the component that rendered them. Repeated list rows are collapsed. Pass `selector` to look inside one part of the page.",
+		inputSchema: schema({
+			selector: { type: "string", description: 'Only inside this element (CSS selector or text=…).' },
+			limit: { type: "integer", minimum: 1, description: "Max lines. Default 60." },
+		}),
+		readOnly: true,
+		run: (a, b) => callApi(b, "getDom", [opts({ selector: str(a.selector, "selector"), limit: int(a.limit, "limit") })], a.tab),
+	},
+	{
+		name: "get_network",
+		title: "Network requests",
+		description:
+			"fetch() requests since page load (last 200): method, URL, status, content type, duration and the line in the app that made the request. Failed requests and unparsable responses also show up in get_errors.",
+		inputSchema: schema({
+			since: SINCE,
+			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 50." },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		run: (a, b) =>
+			callApi(b, "getNetwork", [opts({ since: int(a.since, "since"), last: int(a.last, "last"), format: format(a) })], a.tab),
+	},
+	{
+		name: "get_console",
+		title: "Console output",
+		description:
+			"Console output since page load (last 500): console.log/info/debug/warn/error, one line each, consecutive repeats collapsed (×N). Errors and warnings are also in get_errors, with stacks.",
+		inputSchema: schema({
+			since: SINCE,
+			last: { type: "integer", minimum: 1, description: "Only the last N. Default without since: 100." },
+			level: { type: "string", enum: ["log", "info", "debug", "warn", "error"] },
+			format: FORMAT,
+		}),
+		readOnly: true,
+		run: (a, b) =>
+			callApi(
+				b,
+				"getConsole",
+				[opts({ since: int(a.since, "since"), last: int(a.last, "last"), level: str(a.level, "level"), format: format(a) })],
+				a.tab,
+			),
+	},
+	{
+		name: "reload",
+		title: "Reload the page",
+		description:
+			"Reloads the tab (fresh state, e.g. after an edit HMR couldn't apply cleanly) and waits for it to come back, then returns its problems. Needs agentBridge: { allowUpdate: true }.",
+		inputSchema: schema({}),
+		readOnly: false,
+		async run(a, b) {
+			const tabArg = str(a.tab, "tab");
+			const { tab } = await b.call("reload", [], tabArg);
+			const end = Date.now() + 15_000;
+			await sleep(300);
+			while (Date.now() < end) {
+				const tabs = await b.tabs().catch(() => [] as TabInfo[]);
+				const back = tabs.find(t => t.id !== tab.id && t.url === tab.url) ?? tabs.find(t => t.id !== tab.id);
+				if (back) {
+					await sleep(1000);
+					const { result } = await b.call("getProblems", [{ format: "text" }], back.id);
+					return `Reloaded (now tab ${back.id}).\n\n${render(result)}`;
+				}
+				await sleep(250);
+			}
+			return "The page didn't come back within 15s after the reload. Check the dev server output, then call status.";
+		},
+	},
+	{
+		name: "open_page",
+		title: "Open the app in a browser",
+		description:
+			"Opens the app in a headless Chromium (Playwright, from the project's node_modules) so the other tools have a tab to talk to, when no browser tab is connected. The page stays open until the MCP server exits. Default URL: the dev server's.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				url: { type: "string", description: "Page to open. Default: the dev server URL. A path (\"/settings\") is resolved against it." },
+				headed: { type: "boolean", description: "Show the browser window. Default false." },
+			},
+			additionalProperties: false,
+		},
+		readOnly: false,
+		async run(a, _b, context) {
+			if (!context.openPage) throw new Error("open_page is not available in this server.");
+			return context.openPage(opts({ url: str(a.url, "url"), headed: bool(a.headed, "headed") }) as { url?: string; headed?: boolean });
+		},
+	},
+	{
 		name: "list_tabs",
 		title: "List connected tabs",
 		description:
@@ -243,12 +450,12 @@ export const TOOLS: ToolDef[] = [
 		name: "get_renders",
 		title: "Render log",
 		description:
-			"Every component render recorded since page load (last 500), oldest first, with the commit, the reason (mount, signal, hooks, state, props, context, parent, force) and the changed values. Example line: `[20] commit 4: TodoItem #1942 props (todo.done: false → true) 0ms`. To see what one interaction caused: call mark, have the interaction happen, then call this with `since`. Without `since`, returns the last 50.",
+			"Every component render recorded since page load (last 500), oldest first, with the commit, the reason (mount, signal, hooks, state, props, context, parent, force) and the changed values, the effects the render ran (with the dependencies that changed) and which effect set the state that caused it. Identical renders are collapsed into one line with ×N. HMR updates show as \"— HMR update: file —\" lines. Example line: `[20] commit 4: TodoItem #1942 props (todo.done: false → true) 0ms`. To see what one interaction caused: call mark, have the interaction happen, then call this with `since`. Without `since`, returns the last 50. format \"summary\": one line per component (render counts by reason).",
 		inputSchema: schema({
 			since: SINCE,
 			last: { type: "integer", minimum: 1, description: "Only the last N renders." },
 			target: { type: "string", description: `Only renders of this component. ${TARGET_DESCRIPTION}` },
-			format: FORMAT,
+			format: { ...FORMAT, enum: ["text", "json", "summary"], description: `${FORMAT.description} "summary" is one line per component.` },
 		}),
 		readOnly: true,
 		run: (a, b) =>
@@ -260,7 +467,7 @@ export const TOOLS: ToolDef[] = [
 						since: int(a.since, "since"),
 						last: int(a.last, "last"),
 						target: a.target === undefined ? undefined : toTarget(a.target),
-						format: format(a),
+						format: a.format === "summary" ? "summary" : format(a),
 					}),
 				],
 				a.tab,
@@ -380,7 +587,7 @@ export const TOOLS: ToolDef[] = [
 	},
 ];
 
-const INSTRUCTIONS = `Reads the live Preact component tree, render reasons and signals from a browser tab that has the app open on the Vite dev server (preact-devtools-overlay). The page must be open in a browser; if a tool says no tab is connected, ask the user to open it. Component ids change on every page load: get them from get_tree or find, or use component names and CSS selectors. To find out what an interaction re-rendered and why: mark, let the interaction happen, then get_renders with since.`;
+const INSTRUCTIONS = `Reads the live Preact app in a browser tab open on the Vite dev server (preact-devtools-overlay): problems, errors, the component tree, render reasons, effects and signals. Start with get_problems: it ranks what is wrong and says what to call next. The page must be open in a browser; if a tool says no tab is connected, call open_page (headless) or ask the user to open it. To reproduce a bug: get_dom to see the elements and their selectors, then interact (click/type), which reports what the interaction caused. To verify a fix: save the file, then after_edit. Component ids change on every page load: get them from get_tree or find, or use component names and CSS selectors. To see what something re-rendered and why: mark, let it happen, then get_renders with since.`;
 
 function truncate(text: string): string {
 	if (text.length <= MAX_TOOL_TEXT) return text;
@@ -393,6 +600,8 @@ function isId(id: unknown): id is string | number {
 
 export interface McpServerOptions {
 	bridge: ToolBridge;
+	/** Opens the app in a headless browser, for `open_page`. */
+	openPage?: ToolContext["openPage"];
 	version?: string;
 	/** Called with diagnostics. Defaults to nothing (stdout is the protocol channel). */
 	log?(message: string): void;
@@ -422,7 +631,7 @@ export function createMcpServer(options: McpServerOptions) {
 			if (typeof args !== "object" || Array.isArray(args) || args === null) {
 				throw new Error("arguments must be an object");
 			}
-			const text = await tool.run(args as Record<string, unknown>, bridge);
+			const text = await tool.run(args as Record<string, unknown>, bridge, { openPage: options.openPage });
 			return { content: [{ type: "text", text: truncate(text) }] };
 		} catch (err) {
 			// Tool errors go back to the model, which can correct the call.
@@ -698,9 +907,16 @@ export async function runMcpServer(argv: string[] = process.argv.slice(2)): Prom
 		process.stdout.write(`${USAGE}\n`);
 		return;
 	}
+	const bridge = createBridgeClient(options);
+	const browser = createPageOpener({ root: options.root, url: options.url, bridge });
 	const server = createMcpServer({
-		bridge: createBridgeClient(options),
+		bridge,
+		openPage: browser.open,
 		log: message => process.stderr.write(`[preact-devtools-overlay-mcp] ${message}\n`),
 	});
-	await serveStdio(server, { stdin: process.stdin, stdout: process.stdout });
+	try {
+		await serveStdio(server, { stdin: process.stdin, stdout: process.stdout });
+	} finally {
+		await browser.close();
+	}
 }

@@ -350,6 +350,7 @@ describe("agent API", () => {
 				kind: "effect",
 				count: 4,
 				names: ["leakyEffect"],
+				lastCreated: expect.any(Number),
 				rerenders: { creating: 4, total: 4 },
 			},
 		]);
@@ -364,7 +365,7 @@ describe("agent API", () => {
 		expect(leaks.some(l => l.owner.name === "Fine")).toBe(false);
 		expect(api.getLeaks({ format: "text" })).toContain("Leaky: 5 effects (leakyEffect) still running after it unmounted");
 
-		// Two instances of the same component are two groups.
+		// Unmounted instances of one component share a row.
 		function Twice() {
 			signals.effect(() => void source.value, { name: "twice" });
 			return null;
@@ -372,7 +373,8 @@ describe("agent API", () => {
 		preact.render(h("div", null, h(Twice, null), h(Twice, null)), container);
 		preact.render(null, container);
 		await flush();
-		expect((api.getLeaks() as any[]).filter(l => l.owner.name === "Twice").map(l => l.count)).toEqual([1, 1]);
+		expect((api.getLeaks() as any[]).filter(l => l.owner.name === "Twice")).toMatchObject([{ count: 2, instances: 2 }]);
+		expect(api.getLeaks({ format: "text" })).toContain("Twice (2 unmounted instances): 2 effects (twice) still running");
 
 		// The inventory has every signal, read or not.
 		const unread = signals.signal(1, { name: "neverRead" });
@@ -416,6 +418,23 @@ describe("agent API", () => {
 		]);
 		preact.render(null, container);
 		await flush();
+	});
+
+	it("hides @preact/signals' signal behind a signal-bound DOM prop", async () => {
+		const { preact, signals, api } = env;
+		const query = signals.signal("a", { name: "propQuery" });
+		const before = (api.getSignals({ limit: 10_000 }) as any[]).length;
+		preact.render(preact.h("input", { value: query }), container);
+		await flush();
+		expect((container.firstChild as HTMLInputElement).value).toBe("a");
+		const rows = api.getSignals({ limit: 10_000 }) as any[];
+		expect(rows.filter(r => r.name === "propQuery")).toHaveLength(1);
+		expect(rows.some(r => r.value?.$signal === "propQuery")).toBe(false);
+		expect(rows.length).toBe(before);
+		// A signal of a signal that the app named is still listed.
+		const named = signals.signal(query, { name: "holder" });
+		expect(api.getSignals({ name: "holder" })).toMatchObject([{ value: { $signal: "propQuery", value: "a" } }]);
+		void named;
 	});
 
 	it("forgets the rendering component when a render throws", () => {

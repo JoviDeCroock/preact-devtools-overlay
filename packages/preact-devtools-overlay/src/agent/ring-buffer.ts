@@ -32,6 +32,25 @@ export class RingBuffer<T> {
 		return seq;
 	}
 
+	/**
+	 * Moves the item with sequence number `seq` to the end under a new
+	 * sequence number, with `update(value)` as its value. Only looks at the
+	 * newest `within` items. Returns the new sequence number, or `null` when
+	 * the item isn't there (evicted, or older than `within`).
+	 */
+	bump(seq: number, update: (value: T) => T, within = this.capacity): number | null {
+		const items = this.#items;
+		for (let i = items.length - 1; i >= 0 && i >= items.length - within; i--) {
+			if (items[i].seq !== seq) continue;
+			const value = update(items[i].value);
+			items.splice(i, 1);
+			const next = (this.#last = this.#nextSeq());
+			items.push({ seq: next, value });
+			return next;
+		}
+		return null;
+	}
+
 	/** Sequence number of the newest item ever pushed (0 if none). */
 	get lastSeq(): number {
 		return this.#last;

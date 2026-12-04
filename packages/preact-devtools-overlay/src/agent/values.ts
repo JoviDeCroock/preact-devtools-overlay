@@ -248,6 +248,10 @@ export function describeChange(key: string, prev: unknown, next: unknown, max = 
 		}
 		out.push(`${path}: ${preview(a, 40)} → ${preview(b, 40)}`);
 	};
+	// A new function each render (same name, so same serialization).
+	if (typeof prev === "string" && prev === next && prev.startsWith("[Function")) {
+		return [`${key}: new function, same code`];
+	}
 	walk(key, prev, next, 0);
 	return out;
 }

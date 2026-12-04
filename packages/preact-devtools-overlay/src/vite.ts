@@ -26,7 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Plugin } from "vite";
 import { setupAgentBridge, type AgentBridgeOptions } from "./bridge/server.js";
-import { HOOK_NAMES_FILE, transformHookNames } from "./hook-names.js";
+import { DEPS_MODULE, HOOK_NAMES_FILE, transformHookNames } from "./hook-names.js";
 
 declare const __PDO_VERSION__: string;
 
@@ -45,8 +45,22 @@ export interface PreactDevtoolsOverlayOptions {
 	 * in the Hooks panel and in render reasons. The same transform
 	 * @preact/preset-vite applies with `devToolsEnabled`. Applies to the
 	 * app's own files, not `node_modules`. Defaults to `true`.
+	 *
+	 * Also labels the dependency arrays of `useEffect`, `useLayoutEffect`,
+	 * `useMemo` and `useCallback` with their source text, so render reasons
+	 * can name the dependency that changed.
 	 */
 	hookNames?: boolean;
+	/**
+	 * Name signals after the variable they're assigned to:
+	 * `const query = signal("")` becomes `signal("", { name: "query" })`.
+	 * Applies to `signal`, `computed`, `useSignal` and `useComputed` from
+	 * `@preact/signals` or `@preact/signals-core` when no options are passed.
+	 * The name shows in the Signals panel and the agent API instead of
+	 * "(anonymous signal)". Applies to the app's own files, not
+	 * `node_modules`. Defaults to `true`.
+	 */
+	signalNames?: boolean;
 	/**
 	 * Enable the Signals panel by importing `@preact/signals-debug`.
 	 * `"auto"` (default) enables it when `@preact/signals` is installed, or
@@ -125,6 +139,7 @@ const distDir = path.dirname(fileURLToPath(import.meta.url));
 const clientFile = path.join(distDir, "client.js");
 const overlayFile = path.join(distDir, "index.js");
 const bridgeFile = path.join(distDir, "bridge-client.js");
+const depsFile = path.join(distDir, "deps.js");
 const VERSION = typeof __PDO_VERSION__ === "string" ? __PDO_VERSION__ : "0.0.0";
 const toPosix = (p: string) => p.split(path.sep).join("/");
 
@@ -184,6 +199,7 @@ export function preactDevtoolsOverlay(
 		signalsConsoleLogging = false,
 		overlay = true,
 		hookNames = true,
+		signalNames = true,
 		viteDevTools = true,
 	} = options;
 
@@ -194,6 +210,7 @@ export function preactDevtoolsOverlay(
 	// Vite's own endpoint (its error overlay uses it), under `base`.
 	let openInEditor: string | null = null;
 	let serve = false;
+	let projectRoot = "";
 	// Vite DevTools hosts the panel in its dock (see `devtools.setup` below).
 	let inViteDevTools = false;
 	let dockUrl = DOCK_URL;
@@ -249,6 +266,7 @@ export function preactDevtoolsOverlay(
 		},
 
 		configResolved(config) {
+			projectRoot = typeof config.root === "string" ? toPosix(config.root) : "";
 			const base = /^\//.test(config.base) ? config.base : "/";
 			openInEditor = config.command === "serve" ? `${base.replace(/\/?$/, "/")}__open-in-editor` : null;
 			dockUrl = `${base.replace(/\/?$/, "")}${DOCK_URL}`;
@@ -270,13 +288,19 @@ export function preactDevtoolsOverlay(
 			if (id === ENTRY_URL) return ENTRY_ID;
 			if (id === CONFIG_URL) return CONFIG_ID;
 			if (id === DOCK_URL) return DOCK_ID;
+			// `__pdoDeps`, imported by the modules the names plugin labelled.
+			if (id === DEPS_MODULE && hookNames) return depsFile;
 		},
 
 		async load(id) {
 			if (id === CONFIG_ID) {
 				// Its own module: imports are evaluated in order, so this runs
 				// before the client reads the config.
-				const config = { agentApi, ...(openInEditor ? { openInEditor } : {}) };
+				const config = {
+					agentApi,
+					...(openInEditor ? { openInEditor } : {}),
+					...(serve && agentApi && projectRoot ? { root: projectRoot } : {}),
+				};
 				return `window.__PREACT_DEVTOOLS_OVERLAY_CONFIG__ = ${JSON.stringify(config)};\n`;
 			}
 			if (id === DOCK_ID) return dockModule(overlay === false || overlay === true ? {} : overlay);
@@ -317,6 +341,14 @@ export function preactDevtoolsOverlay(
 						);
 					}
 				}
+			}
+
+			if (serve && agentApi) {
+				// HMR updates and Vite errors for the agent API.
+				lines.push(
+					`import { watchHmr } from ${JSON.stringify(toPosix(clientFile))};`,
+					`if (import.meta.hot) watchHmr(import.meta.hot);`,
+				);
 			}
 
 			if (bridgeEnabled()) {
@@ -373,7 +405,8 @@ export function preactDevtoolsOverlay(
 		},
 	};
 
-	if (!hookNames) return [main];
+	if (!hookNames && !signalNames) return [main];
+	const naming = { hooks: hookNames, deps: hookNames, signals: signalNames };
 
 	const names: Plugin = {
 		name: "preact-devtools-overlay:hook-names",
@@ -382,12 +415,14 @@ export function preactDevtoolsOverlay(
 		// JSX away and after prefresh, whose HMR signatures read
 		// `const [a] = useState()` (a wrapped call would lose its `a`). Before
 		// Vite's import analysis, which only runs after `enforce: "post"`
-		// plugins, so the injected `preact/devtools` import still gets resolved.
+		// plugins, so the injected `preact/devtools` and `__pdoDeps` imports
+		// still get resolved. Signal names are passed as options, without an
+		// import.
 		enforce: "post",
 		transform(code, id) {
 			if (id.startsWith("\0") || id.includes("/node_modules/")) return;
 			if (!HOOK_NAMES_FILE.test(id.replace(/[?#].*$/, ""))) return;
-			return transformHookNames(code, source => this.parse(source)) ?? undefined;
+			return transformHookNames(code, source => this.parse(source), naming) ?? undefined;
 		},
 	};
 	return [main, names];

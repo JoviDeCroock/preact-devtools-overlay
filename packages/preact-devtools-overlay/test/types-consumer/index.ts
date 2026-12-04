@@ -9,6 +9,7 @@ import "preact-devtools-overlay/auto";
 import { configureSignalsDebug, type AgentApi } from "preact-devtools-overlay/client";
 import { preactDevtoolsOverlay } from "preact-devtools-overlay/vite";
 import { createMcpServer, runMcpServer } from "preact-devtools-overlay/mcp";
+import { test as pwTest, expect as pwExpect, type PreactProblem } from "preact-devtools-overlay/playwright";
 
 const el: PreactDevtoolsOverlay = mountOverlay({ open: true, tab: "signals" });
 const tab: OverlayTab = el.tab;
@@ -37,6 +38,22 @@ const reason: "mount" | "signal" | "hooks" | "state" | "props" | "parent" | "for
 api?.getTree({ format: "text" });
 // @ts-expect-error - unknown option value
 api?.getTree({ format: "yaml" });
+
+// The Playwright fixture.
+pwTest.use({ preactProblems: "error" });
+// @ts-expect-error - unknown mode
+pwTest.use({ preactProblems: "fail" });
+pwTest("fixture", async ({ page, preact }) => {
+	await page.goto("/");
+	const since: number = await preact.mark();
+	const problems: PreactProblem[] = await preact.problems({ since });
+	pwExpect(problems.map(p => p.severity satisfies "error" | "warning" | "info")).toEqual([]);
+	await preact.expectNoProblems({ since, ignore: ["remount"], severity: "error" });
+	// @ts-expect-error - unknown problem kind
+	await preact.expectNoProblems({ ignore: ["typo"] });
+	const count: number = await preact.expectRenderCount("TodoList", { since, max: 2 });
+	return void count;
+});
 
 // @ts-expect-error - types must not silently degrade to `any`.
 el.definitelyNotAMethod();

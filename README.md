@@ -58,8 +58,15 @@ preactDevtoolsOverlay({
 	preactDebug: true,
 	// Name useState/useReducer/useRef/useMemo hooks after their variable
 	// (`const [count] = useState(0)` → "count") in the Hooks panel and in
-	// render reasons. What preset-vite's `devToolsEnabled` does. Default: true
+	// render reasons. What preset-vite's `devToolsEnabled` does. Also labels
+	// useEffect/useLayoutEffect/useMemo/useCallback dependency arrays with
+	// their source text (`[options, user.id]`). Default: true
 	hookNames: true,
+	// Name signals after their variable: `const query = signal("")` gets
+	// `{ name: "query" }`. Covers signal/computed/useSignal/useComputed from
+	// @preact/signals(-core) called without options, in the app's own files.
+	// Shown in the Signals panel and the agent API. Default: true
+	signalNames: true,
 	// Enable the Signals panel via `@preact/signals-debug`.
 	// "auto" (default) enables it when the app depends on `@preact/signals`
 	// or `@preact/signals-core`.
@@ -115,6 +122,13 @@ also exposes the devtools as plain data:
 
 ```js
 const api = window.__PREACT_DEVTOOLS_OVERLAY__.api;
+api.getProblems({ format: "text" });      // what's wrong, most severe first: errors, render loops,
+                                          // unstable effect deps, index keys, remounts, leaks, slow renders
+api.getErrors({ format: "text" });        // render/effect/handler errors, rejections, failed fetches,
+                                          // console.error, Vite errors, with component and source line
+api.getDom({ format: "text" });           // headings and controls, with a target for interact()
+await api.interact({ action: "click", target: "text=Save" }); // plays the user, reports what it caused
+await api.afterEdit();                    // after saving a file: errors, renders, problems since the HMR update
 api.getTree({ format: "text" });          // indented component tree
 api.inspect("[data-testid=save]");        // props, state, hooks, signals, source location
 const since = api.mark();
@@ -153,7 +167,9 @@ server relays the call to the tab over its HMR websocket:
 agent ─MCP─► preact-devtools-overlay-mcp ─HTTP─► vite dev server ─HMR websocket─► tab: api.getTree()
 ```
 
-Claude Code, from the project directory:
+`npx preact-devtools-overlay init` registers it for you (see
+[`init`](#setting-a-project-up-for-agents-init)). By hand, for Claude Code,
+from the project directory:
 
 ```sh
 claude mcp add preact-devtools -- npx preact-devtools-overlay-mcp
@@ -172,11 +188,13 @@ Or in `.mcp.json` (most other clients use the same shape):
 }
 ```
 
-Tools: `list_tabs`, `get_tree`, `find`, `inspect`, `why_did_render`,
-`get_renders`, `mark`, `get_signals`, `get_signal_updates`,
-`get_signal_graph`, `get_leaks`, `get_remounts`, `status` and `update`.
-They return the compact text
-format by default.
+Tools: `get_problems` (start here), `get_errors`, `after_edit`, `interact`,
+`get_dom`, `get_network`, `get_console`, `reload`, `open_page` (opens the app
+in a headless Chromium when the project has Playwright), `list_tabs`,
+`get_tree`, `find`, `inspect`, `why_did_render`, `get_renders`, `mark`,
+`get_signals`, `get_signal_updates`, `get_signal_graph`, `get_leaks`,
+`get_remounts`, `status` and `update`. They return the compact text format
+by default.
 
 - **Finding the dev server.** On startup the dev server writes its URL, its
   root and a random token to a file in your user's cache directory
@@ -202,8 +220,9 @@ format by default.
   Other processes running on your machine are trusted, as Vite trusts them.
   Set
   `agentBridge: { allowRemote: true }` to accept both from the network; the
-  token is still required. `update()` changes app state, so the bridge
-  refuses it unless you set `agentBridge: { allowUpdate: true }`.
+  token is still required. `update()`, `interact()` and `reload()` change
+  the page, so the bridge refuses them unless you set
+  `agentBridge: { allowUpdate: true }`.
   `agentBridge: false` turns the endpoints off.
 - **Limits.** The page must be open, and answer within 10 seconds
   (`agentBridge.timeout`); a tab paused in the debugger or frozen in the
@@ -219,6 +238,84 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:5173/__preact-devtool
 	-d '{ "method": "getTree", "args": [{ "format": "text" }] }'
 # { "ok": true, "result": "App #1938\n  Counter #1939\n…", "tab": { "id": "1", "url": "http://localhost:5173/", … } }
 ```
+
+### Setting a project up for agents: `init`
+
+```sh
+npx preact-devtools-overlay init            # shows the changes, asks, writes
+npx preact-devtools-overlay init --dry-run  # only shows them
+npx preact-devtools-overlay init --yes      # no question (needed without a terminal)
+```
+
+Run it in the package that runs Vite (its `package.json` must depend on
+`vite` and `preact`). It:
+
+- adds the `preact-devtools` MCP server to `.mcp.json` (Claude Code), and to
+  `.cursor/mcp.json` (Cursor) and `.vscode/mcp.json` (VS Code, which uses
+  `servers` and `"type": "stdio"`) when `.cursor/` or `.vscode/` exist, or
+  when you pass `--cursor` / `--vscode`. Other servers stay as they are, an
+  existing `preact-devtools` entry is never replaced, and a file that isn't
+  plain JSON (e.g. with comments) is left alone, with the snippet to add
+  printed instead;
+- appends a short section to `AGENTS.md` and/or `CLAUDE.md` (creating
+  `AGENTS.md` if there's neither; `CLAUDE.md` is skipped when it imports
+  `@AGENTS.md`) that tells agents to use the MCP tools, starting with
+  `get_problems`, and points them to
+  `node_modules/preact-devtools-overlay/AGENTS.md`. A
+  `<!-- preact-devtools-overlay -->` marker keeps it from being added twice;
+- checks that `vite.config.*` uses `preactDevtoolsOverlay()`, and if not,
+  prints what to add. It never edits your Vite config.
+
+Running it again changes nothing. Pass `--cwd <dir>` to run it on another
+directory.
+
+### Playwright fixture
+
+`preact-devtools-overlay/playwright` extends Playwright's `test` with a
+`preact` fixture for the page under test (`@playwright/test` is an optional
+peer dependency):
+
+```ts
+import { test, expect } from "preact-devtools-overlay/playwright";
+
+test("toggling a todo re-renders one item", async ({ page, preact }) => {
+	await page.goto("/");
+	await preact.waitForApi();
+	const since = await preact.mark();
+	await page.getByRole("checkbox").first().click();
+	// A render budget: identical renders the API collapses still count.
+	await preact.expectRenderCount("TodoItem", { since, max: 1 });
+	// Errors, render loops, unstable keys, remounts, leaks, …
+	await preact.expectNoProblems({ since, ignore: ["slow-render"] });
+});
+```
+
+| Method | |
+| --- | --- |
+| `waitForApi({ timeout? })` | Waits for `window.__PREACT_DEVTOOLS_OVERLAY__.api` (5s by default). |
+| `mark()` | A cursor for `since`. |
+| `renders({ since?, target? })` | `api.getRenders()` rows. |
+| `problems({ since? })` / `errors({ since?, last? })` | `api.getProblems()` / `api.getErrors()` rows. |
+| `expectNoProblems({ since?, ignore?, severity? })` | Fails on problems at `severity` (`"warning"` by default) or above, except the `ignore`d kinds. |
+| `expectRenderCount(target, { since?, max })` | Fails when `target` rendered more than `max` times. Returns the count. |
+
+Targets are a component name, a CSS selector or a devtools id. Failures
+carry the API's text output (the problems, or each render of the component
+and why it happened), so the test report tells you, or your agent, what went
+wrong. If the page's agent API is missing, or older than a method, the error
+says so.
+
+To check every test, opt in to the problems check:
+
+```ts
+test.use({ preactProblems: "error" }); // or "warn", default "off"
+```
+
+After each passing test, `"error"` fails it when the page reports problems
+of severity `error`; `"warn"` only prints them. Either way they're attached
+to the test as `preact-problems`. It checks the page as it is at the end of
+the test. With your own fixtures, combine them with `mergeTests()`, or build
+the fixture yourself with `createPreactFixture(page)`.
 
 ## Usage without Vite
 

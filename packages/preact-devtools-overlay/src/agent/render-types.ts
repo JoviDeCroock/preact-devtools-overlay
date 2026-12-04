@@ -36,8 +36,44 @@ export interface RenderLogEntry {
 	signals?: Change[];
 	/** Consumed contexts (`useContext`, `contextType`) whose value changed, keyed by display name. */
 	context?: Change[];
+	/** Effects this render scheduled (re-renders only), with the dependencies that changed. */
+	effects?: EffectRun[];
+	/** What set the state that caused this render, when known (e.g. an effect calling a state setter). */
+	cause?: RenderCause;
+	/** The component's `key`, when it looks like an index key (equals its position among its siblings) and it kept local state while its props changed. */
+	indexKey?: string | number;
 	/** Render time of the component itself plus its subtree. */
 	durationMs: number;
+	/** Identical renders collapsed into this entry (a render loop, typically). Absent means 1. */
+	repeat?: number;
+	/** With `repeat`: commit and time of the first of the collapsed renders. */
+	firstCommit?: number;
+	firstTime?: number;
+	/** With `repeat`: the collapsed renders had the same changes but different values. */
+	valuesVary?: boolean;
+	/** @internal With `repeat`: [seq, commit, time] of each collapsed render (the newest 1000), for `since` queries. */
+	occurrences?: number[];
 	/** @internal Used to resolve the devtools id at query time. */
 	component: WeakRef<object> | null;
+}
+
+export interface EffectRun {
+	/** `useEffect` or `useLayoutEffect`. */
+	hook: "useEffect" | "useLayoutEffect";
+	/** Hook index in the component (as in `inspect()`). */
+	index: number;
+	/** Dependencies that changed, keyed by their source text (with the Vite plugin) else `dep[i]`. `"none"`: no dependency array, runs after every render. */
+	deps: Change[] | "none";
+	/** Start of the effect function's source, to find it in the code. */
+	source?: string;
+}
+
+export interface RenderCause {
+	/** E.g. "useEffect[1]". */
+	effect: string;
+	/** The component whose effect set the state. */
+	name: string;
+	component: WeakRef<object> | null;
+	/** The effect belongs to the component that re-rendered. */
+	self: boolean;
 }

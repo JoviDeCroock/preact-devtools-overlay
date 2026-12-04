@@ -1,0 +1,425 @@
+// @vitest-environment jsdom
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { nameDeps } from "../src/agent/deps";
+
+/** Like agent-api.test.ts: client first, then Preact (once per file). */
+async function load() {
+	const client = await import("../src/client");
+	await import("preact/debug");
+	const signalsDebug = await import("@preact/signals-debug");
+	client.configureSignalsDebug(signalsDebug.setDebugOptions as any, { consoleLogging: false });
+	const preact = await import("preact");
+	const hooks = await import("preact/hooks");
+	const signals = await import("@preact/signals");
+	expect(client.trackSignals(signals.Signal, signals.effect, signals.computed)).toBe(true);
+	const api = window.__PREACT_DEVTOOLS_OVERLAY__!.api!;
+	return { client, preact, hooks, signals, api };
+}
+
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+describe("agent diagnostics", () => {
+	let container: HTMLElement;
+	let env: Awaited<ReturnType<typeof load>>;
+
+	beforeAll(async () => {
+		env = await load();
+	});
+	beforeEach(() => {
+		container = document.createElement("div");
+		document.body.append(container);
+	});
+	afterEach(() => {
+		env.preact.render(null, container);
+		container.remove();
+	});
+
+	it("collapses a render loop and explains it: effect, unstable dependency, state it sets", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		let runs = 0;
+		function Results() {
+			const [list, setList] = hooks.useState<string[]>([]);
+			const options = { caseSensitive: false };
+			hooks.useEffect(
+				() => {
+					// A loop that stops by itself, so the test ends.
+					if (runs++ < 25) setList(["a"]);
+				},
+				nameDeps([options], ["options"]),
+			);
+			return h("ul", null, list.map(x => h("li", { key: x }, x)));
+		}
+		const mark = api.mark();
+		preact.render(h(Results, null), container);
+		await vi.waitFor(() => expect(runs).toBeGreaterThan(25), { timeout: 5000 });
+		await wait(50);
+
+		const rows = api.getRenders({ since: mark, target: "Results" }) as any[];
+		// Mount, the first real change, then one collapsed entry for the loop.
+		expect(rows.length).toBeLessThanOrEqual(3);
+		const loop = rows[rows.length - 1];
+		expect(loop.repeat).toBeGreaterThanOrEqual(20);
+		expect(loop.cause).toMatchObject({ effect: "useEffect[1]", name: "Results", self: true });
+		expect(loop.effects[0].deps[0].key).toBe("options");
+
+		const text = api.getRenders({ since: mark, target: "Results", format: "text" }) as string;
+		expect(text).toMatch(/×\d+ \(commits \d+–\d+ in [\d.]+m?s, (identical|values vary)\) ← set by its own useEffect\[1\]/);
+		expect(text).toContain("ran useEffect[1] (deps changed: options: new object, same value)");
+
+		const problems = api.getProblems({ since: mark, format: "text" }) as string;
+		expect(problems).toMatch(/\[error\] Render loop: Results #\d+ rendered \d+×/);
+		expect(problems).toContain(
+			"The state is set by its own useEffect[1], which re-runs every render because options is a new object each render (same value).",
+		);
+
+		// Counts after a cursor exclude the repeats before it.
+		const later = api.mark();
+		expect(api.getRenders({ since: later, target: "Results" })).toEqual([]);
+		expect(api.getProblems({ since: later })).toEqual([]);
+	});
+
+	it("reports effects that re-run on a new function every render", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		let rerender!: () => void;
+		function Search({ onChange }: { onChange: () => void }) {
+			hooks.useEffect(() => {}, nameDeps([onChange], ["onChange"]));
+			return null;
+		}
+		function Parent() {
+			const [, set] = hooks.useState(0);
+			rerender = () => set(n => n + 1);
+			return h(Search, { onChange: () => {} });
+		}
+		const mark = api.mark();
+		preact.render(h(Parent, null), container);
+		for (let i = 0; i < 3; i++) {
+			rerender();
+			await wait(10);
+		}
+		const problems = api.getProblems({ since: mark }) as any[];
+		const p = problems.find(x => x.kind === "unstable-deps");
+		expect(p.title).toMatch(/useEffect\[0\] in Search #\d+ re-ran 3× because onChange is a new function on every render/);
+	});
+
+	it("flags index keys on a list that keeps stale local state", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		let toggle!: () => void;
+		function Row({ label }: { label: string }) {
+			const [selected] = hooks.useState(false);
+			return h("li", null, selected ? "✓" : "", label);
+		}
+		function List() {
+			const [items, setItems] = hooks.useState(["apple", "banana", "cherry"]);
+			toggle = () => setItems(["cherry"]);
+			return h("ul", null, items.map((x, i) => h(Row, { key: i, label: x })));
+		}
+		const mark = api.mark();
+		preact.render(h(List, null), container);
+		toggle();
+		await wait(20);
+		const row = (api.getRenders({ since: mark, target: "Row" }) as any[]).find(r => r.indexKey !== undefined);
+		expect(row.indexKey).toBe(0);
+		const problems = api.getProblems({ since: mark, format: "text" }) as string;
+		expect(problems).toContain("Row is keyed by its index and keeps its local state when the list changes (1 item affected)");
+		expect(problems).toMatch(/Row #\d+ \(key 0\): label: "apple" → "cherry"/);
+	});
+
+	it("records render errors with the component and its owner path", async () => {
+		const { preact, api } = env;
+		const { h } = preact;
+		// No error boundary: preact/debug rethrows caught errors asynchronously.
+		function Boundary({ children }: { children?: any }) {
+			return children;
+		}
+		function Badge({ user }: { user: { name: string } | null }) {
+			return h("span", null, user!.name);
+		}
+		const mark = api.mark();
+		expect(() => preact.render(h(Boundary, null, h(Badge, { user: null })), container)).toThrow(TypeError);
+		const errors = (api.getErrors({ since: mark }) as any[]).filter(e => e.kind === "render");
+		expect(errors[0]).toMatchObject({
+			kind: "render",
+			component: { name: "Badge", path: "Boundary > Badge" },
+		});
+		expect(errors[0].message).toMatch(/^TypeError: /);
+		const text = api.getErrors({ since: mark, format: "text" }) as string;
+		expect(text).toMatch(/\[\d+\] Render error in Badge \(Boundary > Badge\): TypeError/);
+		const problems = (api.getProblems({ since: mark }) as any[]).filter(p => p.severity === "error");
+		expect(problems[0]).toMatchObject({ kind: "error", target: { name: "Badge" } });
+	});
+
+	it("attributes errors thrown by event handlers to the element and component", async () => {
+		const { preact, api } = env;
+		const { h } = preact;
+		function Add() {
+			return h(
+				"button",
+				{
+					"data-testid": "add",
+					onClick: () => {
+						throw new Error("no price");
+					},
+				},
+				"Add",
+			);
+		}
+		preact.render(h(Add, null), container);
+		const mark = api.mark();
+		// jsdom reports listener errors on window, like browsers do.
+		const onError = (e: ErrorEvent) => e.preventDefault();
+		window.addEventListener("error", onError);
+		try {
+			const report = (await api.interact({ action: "click", target: "text=Add" }, { format: "text" })) as string;
+			expect(report).toMatch(/^Clicked <button data-testid="add">/);
+			expect(report).toMatch(/Event handler error in "click" handler on <button data-testid="add"> in Add #\d+.*: Error: no price/);
+		} finally {
+			window.removeEventListener("error", onError);
+		}
+		const errors = api.getErrors({ since: mark }) as any[];
+		expect(errors[0]).toMatchObject({ kind: "event-handler", event: "click", component: { name: "Add" } });
+	});
+
+	it("records console.error and console.warn, but not its own output", () => {
+		const { api } = env;
+		const mark = api.mark();
+		const spy = vi.spyOn(console, "error");
+		try {
+			console.error("Something %s happened", "bad", { code: 1 });
+			console.error("[preact-devtools-overlay] internal");
+			console.error("Something %s happened", "bad", { code: 1 });
+		} finally {
+			spy.mockRestore();
+		}
+		const errors = api.getErrors({ since: mark }) as any[];
+		expect(errors).toHaveLength(1);
+		expect(errors[0]).toMatchObject({ kind: "console.error", message: 'Something bad happened {"code":1}', count: 2 });
+	});
+
+	it("types into inputs one character at a time", async () => {
+		const { preact, hooks, api } = env;
+		const { h } = preact;
+		const seen: string[] = [];
+		function Field() {
+			const [value, setValue] = hooks.useState("");
+			return h("input", {
+				"data-testid": "q",
+				value,
+				onInput: (e: any) => {
+					seen.push(e.currentTarget.value);
+					setValue(e.currentTarget.value);
+				},
+			});
+		}
+		preact.render(h(Field, null), container);
+		const report = (await api.interact([{ action: "type", target: "[data-testid=q]", text: "abc" }], { format: "text" })) as string;
+		expect(seen).toEqual(["a", "ab", "abc"]);
+		expect(report).toContain('Typed "abc" into <input data-testid="q">');
+		expect(report).toMatch(/Field #\d+: 3 renders \(hooks 3[;)]/);
+		await expect(api.interact({ action: "click", target: "#nope" })).rejects.toThrow('No element matches "#nope"');
+	});
+
+	it("marks HMR updates in the render log and waits for them in afterEdit", async () => {
+		const { client, api } = env;
+		const handlers = new Map<string, (data: any) => void>();
+		client.watchHmr({ on: (event, cb) => void handlers.set(event, cb) });
+		const payload = { type: "update", updates: [{ type: "js-update", path: "/src/app.tsx", acceptedPath: "/src/app.tsx" }] };
+		const pending = api.afterEdit({ timeout: 2000, settle: 20, format: "text" }) as Promise<string>;
+		handlers.get("vite:beforeUpdate")!(payload);
+		handlers.get("vite:afterUpdate")!(payload);
+		const text = await pending;
+		expect(text).toMatch(/^HMR update applied \(\/src\/app\.tsx\)\./);
+		expect(text).toContain("Problems since:");
+
+		// An error that arrives before afterEdit is called still counts.
+		handlers.get("vite:error")!({ err: { message: "Unexpected token", plugin: "vite:oxc", id: "/app/src/app.tsx", loc: { file: "/app/src/app.tsx", line: 3, column: 7 }, frame: "> 3 | <div" } });
+		const errors = api.getErrors({ last: 1 }) as any[];
+		expect(errors[0]).toMatchObject({ kind: "vite", message: "[vite:oxc] Unexpected token", source: "/app/src/app.tsx:3:7", frame: "> 3 | <div" });
+		expect(await api.afterEdit({ timeout: 10, settle: 5, format: "text" })).toMatch(/^Vite error after the edit/);
+
+		const { preact } = env;
+		const mark = api.mark() - 5;
+		preact.render(preact.h("p", null), container);
+		expect(api.getRenders({ since: 1, format: "text" })).toMatch(/— \[\d+\] HMR update: \/src\/app\.tsx —/);
+		void mark;
+	});
+
+	it("times out afterEdit when no update comes", async () => {
+		const text = (await env.api.afterEdit({ timeout: 10, settle: 5, format: "text" })) as string;
+		expect(text).toMatch(/^No HMR update within 10ms, and none since the last afterEdit/);
+	});
+
+	it("lists interactive elements with selectors and owners", () => {
+		const { preact, api } = env;
+		const { h } = preact;
+		function Toolbar() {
+			return h(
+				"div",
+				null,
+				h("h2", null, "Notes"),
+				h("input", { "data-testid": "draft", value: "hi", placeholder: "New note" }),
+				...[1, 2, 3].map(n => h("button", { key: n, "aria-label": `Delete note ${n}` }, "×")),
+			);
+		}
+		preact.render(h(Toolbar, null), container);
+		const text = api.getDom() as string;
+		expect(text).toContain('h2 "Notes" → text=Notes');
+		expect(text).toMatch(/input type=text value="hi" placeholder="New note" → \[data-testid="draft"\]  \(Toolbar #\d+\)/);
+		expect(text).toMatch(/button "×" aria-label="Delete note 1" → \[aria-label="Delete note 1"\]/);
+		expect(text).toContain("… 2 more like the line above");
+	});
+
+	it("keeps console output", () => {
+		const { api } = env;
+		const mark = api.mark();
+		const spy = vi.spyOn(console, "log");
+		try {
+			console.log("[stats] updated");
+			console.log("[stats] updated");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(api.getConsole({ since: mark, format: "text" })).toMatch(/^\[\d+\] log: \[stats\] updated ×2$/);
+	});
+
+	it("finds effect() created in useEffect and never disposed", async () => {
+		const { preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const tick = signals.signal(0);
+		function Stats() {
+			hooks.useEffect(() => {
+				signals.effect(() => void tick.value);
+			}, []);
+			return null;
+		}
+		preact.render(h(Stats, null), container);
+		await wait(50);
+		preact.render(null, container);
+		const leaks = api.getLeaks({ format: "text" }) as string;
+		expect(leaks).toContain("Stats: 1 effect still running after it unmounted, created in its useEffect/useLayoutEffect.");
+	});
+
+	it("doesn't leave signal subscriptions behind when inspecting hooks", async () => {
+		const { preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const count = signals.signal(0);
+		function Reader() {
+			// Hooks: inspect() re-runs the component to read them.
+			const [label] = hooks.useState("n");
+			return h("p", null, `${label}=${count.value}`);
+		}
+		preact.render(h(Reader, null), container);
+		const mark = api.mark();
+		const before = (api.getSignals({}) as any[]).find(s => s.value === 0 && s.readBy?.some((r: any) => r.name === "Reader"));
+		api.inspect("Reader");
+		count.value++;
+		await wait(20);
+		expect(api.getErrors({ since: mark })).toEqual([]);
+		const after = (api.getSignals({}) as any[]).find(s => s.readBy?.some((r: any) => r.name === "Reader") && s.value === 1);
+		expect(after.subscribers).toBe(before.subscribers);
+	});
+
+	it("reports a render loop that stopped when the edit was applied as fixed", async () => {
+		const { client, preact, hooks, api } = env;
+		const { h } = preact;
+		const handlers = new Map<string, (data: any) => void>();
+		client.watchHmr({ on: (event, cb) => void handlers.set(event, cb) });
+		let fixed = false;
+		let runs = 0;
+		function Spinner() {
+			const [, setN] = hooks.useState({});
+			const options = {};
+			hooks.useEffect(() => {
+				runs++;
+				if (!fixed) setN({});
+			}, [options]);
+			return null;
+		}
+		preact.render(h(Spinner, null), container);
+		await vi.waitFor(() => expect(runs).toBeGreaterThan(12), { timeout: 5000 });
+		const payload = { updates: [{ type: "js-update", path: "/src/spinner.tsx" }] };
+		// The old code keeps looping while the updated module loads.
+		handlers.get("vite:beforeUpdate")!(payload);
+		const at = runs;
+		await vi.waitFor(() => expect(runs).toBeGreaterThan(at + 12), { timeout: 5000 });
+		fixed = true;
+		await wait(50);
+		handlers.get("vite:afterUpdate")!(payload);
+		await wait(1100);
+		const text = (await api.afterEdit({ timeout: 10, settle: 5, format: "text" })) as string;
+		expect(text).toMatch(/^HMR update applied \(\/src\/spinner\.tsx\)/);
+		const current = text.slice(text.indexOf("Problems since:")).split("Possibly fixed")[0];
+		expect(current).not.toContain("Render loop");
+		expect(text).toMatch(/Possibly fixed: not seen since the latest code change[\s\S]*- was: Render loop: Spinner/);
+		// The renders before and after the update didn't merge into one line.
+		expect(api.getRenders({ target: "Spinner", format: "text" })).toMatch(/×\d+[^\n]*\n— \[\d+\] HMR update: \/src\/spinner\.tsx —\n[^\n]*×\d+/);
+	});
+
+	it("collapses a leak repeated by every mount into one row", async () => {
+		const { preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const tick = signals.signal(0);
+		let started = 0;
+		function Ticker() {
+			hooks.useEffect(() => {
+				started++;
+				signals.effect(() => void tick.value);
+			}, []);
+			return null;
+		}
+		for (let i = 1; i <= 3; i++) {
+			preact.render(h(Ticker, null), container);
+			await vi.waitFor(() => expect(started).toBe(i));
+			preact.render(null, container);
+		}
+		const leaks = api.getLeaks({ format: "text" }) as string;
+		expect(leaks).toContain("Ticker (3 unmounted instances): 3 effects still running after it unmounted");
+		expect(leaks.split("\n").filter(l => l.startsWith("Ticker"))).toHaveLength(1);
+	});
+
+	it("names what changed in the render summary", () => {
+		const { preact, api } = env;
+		const { h } = preact;
+		function Item(_: { onDelete: () => void; label: string }) {
+			return null;
+		}
+		function List() {
+			return h("div", null, h(Item, { onDelete: () => {}, label: "a" }));
+		}
+		preact.render(h(List, null), container);
+		const mark = api.mark();
+		preact.render(h(List, null), container);
+		preact.render(h(List, null), container);
+		const summary = api.getRenders({ since: mark, format: "summary" }) as string;
+		expect(summary).toMatch(/Item #\d+: 2 renders \(props 2; changed: onDelete: new function each time, same value\)/);
+	});
+
+	it("lists leaks created before the latest edit as possibly fixed", async () => {
+		const { client, preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const handlers = new Map<string, (data: any) => void>();
+		client.watchHmr({ on: (event, cb) => void handlers.set(event, cb) });
+		const tick = signals.signal(0);
+		let started = 0;
+		function Logger() {
+			hooks.useEffect(() => {
+				started++;
+				signals.effect(() => void tick.value);
+			}, []);
+			return null;
+		}
+		preact.render(h(Logger, null), container);
+		await vi.waitFor(() => expect(started).toBe(1));
+		preact.render(null, container);
+		expect(api.getProblems({ format: "text" })).toMatch(/\d+\. \[warning\] Logger: 1 effect still running/);
+		const payload = { updates: [{ type: "js-update", path: "/src/logger.tsx" }] };
+		handlers.get("vite:beforeUpdate")!(payload);
+		handlers.get("vite:afterUpdate")!(payload);
+		await wait(80);
+		const text = api.getProblems({ format: "text" }) as string;
+		expect(text).toMatch(/Possibly fixed[\s\S]*- was: Logger: 1 effect still running/);
+		expect(text.split("Possibly fixed")[0]).not.toContain("Logger");
+	});
+});

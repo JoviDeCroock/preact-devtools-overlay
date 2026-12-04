@@ -28,6 +28,11 @@ Entry points:
 - `preact-devtools-overlay/mcp` and the `preact-devtools-overlay-mcp` bin:
   stdio MCP server that reads the agent API of a tab open in the Vite dev
   server
+- `preact-devtools-overlay/playwright`: Playwright `test` with a `preact`
+  fixture (render budgets, `expectNoProblems()`)
+- the `preact-devtools-overlay` bin: `npx preact-devtools-overlay init`
+  registers the MCP server for Claude Code, Cursor and VS Code and points
+  `AGENTS.md`/`CLAUDE.md` at it
 
 On the dev server, the devtools are also available as data for coding
 agents on `window.__PREACT_DEVTOOLS_OVERLAY__.api`: the component tree,

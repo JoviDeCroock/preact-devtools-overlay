@@ -30,6 +30,17 @@ import { RingBuffer } from "./agent/ring-buffer.js";
 import { instrumentRenders, type RenderLogEntry } from "./agent/render-log.js";
 import { SignalsStore, watchSignalsDebug, type SignalUpdate } from "./agent/signals.js";
 import { createAgentApi } from "./agent/api.js";
+import { createRenderSink } from "./agent/render-buffer.js";
+import {
+	createErrorLog,
+	createHmrLog,
+	weak,
+	type ErrorEntry,
+	type HmrEvent,
+	type HotLike,
+	type NetworkEntry,
+	type ConsoleEntry,
+} from "./agent/errors.js";
 
 declare const __PDO_VERSION__: string;
 
@@ -42,6 +53,27 @@ export type { OverlayClientState, OverlayClientConfig } from "./shared.js";
 export const MAX_RENDER_LOG = 500;
 /** Remounts kept for the agent API. */
 export const MAX_REMOUNTS = 200;
+/** Errors and warnings kept for the agent API. */
+export const MAX_ERRORS = 200;
+/** HMR updates kept for the agent API. */
+export const MAX_HMR_EVENTS = 100;
+/** fetch() requests kept for the agent API. */
+export const MAX_REQUESTS = 200;
+/** Console messages kept for the agent API. */
+export const MAX_CONSOLE = 500;
+
+let hmrLog: ReturnType<typeof createHmrLog> | null = null;
+const pendingHot: HotLike[] = [];
+
+/**
+ * Records Vite's HMR updates and errors for the agent API (`getErrors()`,
+ * markers in `getRenders()`, `waitForUpdate()`). The Vite plugin calls it
+ * with `import.meta.hot`.
+ */
+export function watchHmr(hot: HotLike) {
+	if (hmrLog) hmrLog.connect(hot);
+	else pendingHot.push(hot);
+}
 
 function install() {
 	if (window.__PREACT_DEVTOOLS_OVERLAY__) return;
@@ -81,14 +113,21 @@ function install() {
 	// Agent API: a page-side copy of the component tree, fed by the same
 	// messages the Components panel receives.
 	const tree = new ComponentTree();
-	const remounts = new RingBuffer<Remount & { time: number; path: string }>(MAX_REMOUNTS, nextSeq);
+	const remounts = new RingBuffer<Remount & { time: number; path: string; afterHmr?: boolean }>(MAX_REMOUNTS, nextSeq);
 	let treeBroken = false;
 	const onHookEvent = (type: string, data: unknown) => {
 		if (type !== "operation_v2" || treeBroken || !Array.isArray(data)) return;
 		try {
 			const applied = tree.apply(data);
 			for (const r of applied.remounts) {
-				remounts.push({ ...r, time: performance.now(), path: tree.path(r.id).join(" > ") });
+				const time = performance.now();
+				const lastHmr = hmrLog?.lastUpdate()?.value;
+				remounts.push({
+					...r,
+					time,
+					path: tree.path(r.id).join(" > "),
+					...(lastHmr && time - lastHmr.time < 2000 ? { afterHmr: true } : {}),
+				});
 			}
 		} catch (err) {
 			// A message we can't decode means the tree is out of sync for good.
@@ -135,6 +174,30 @@ function install() {
 	if (agentApi) {
 		const hook = window.__PREACT_DEVTOOLS__;
 		const renders = new RingBuffer<RenderLogEntry>(MAX_RENDER_LOG, nextSeq);
+		const hmr = new RingBuffer<HmrEvent>(MAX_HMR_EVENTS, nextSeq);
+		// Repeats don't collapse across an HMR update: the old code's renders
+		// and the new code's stay apart.
+		let domEvents = 0;
+		const pushRender = createRenderSink(
+			renders,
+			() => hmr.lastSeq,
+			() => domEvents,
+		);
+		const errorBuffer = new RingBuffer<ErrorEntry>(MAX_ERRORS, nextSeq);
+		const requests = new RingBuffer<NetworkEntry>(MAX_REQUESTS, nextSeq);
+		const consoleLog = new RingBuffer<ConsoleEntry>(MAX_CONSOLE, nextSeq);
+		const errors = createErrorLog(errorBuffer, undefined, requests, consoleLog);
+		errors.install(window);
+		const unmounts = new RingBuffer<{ name: string; time: number }>(MAX_RENDER_LOG, nextSeq);
+		let storage: Storage | null = null;
+		try {
+			storage = window.sessionStorage;
+		} catch {
+			// Blocked (sandboxed iframe).
+		}
+		hmrLog = createHmrLog(hmr, errors, { currentSeq: () => seq, storage });
+		for (const hot of pendingHot.splice(0)) hmrLog.connect(hot);
+		const waitForUpdate = hmrLog.waitForUpdate;
 		let commit = 0;
 		const rendering = createRenderContext();
 		const registry = new SignalRegistry(rendering);
@@ -151,13 +214,26 @@ function install() {
 								options,
 								rendererConfig,
 								/^11\./.test(String(version)) ? bindingsV11 : bindingsV10,
-								entries => entries.forEach(e => renders.push(e)),
+								entries => entries.forEach(pushRender),
 								() => ++commit,
 								{
 									rendering,
 									hookNames,
 									onRerender: c => registry.rerendered(c),
-									onUnmount: c => registry.unmounted(c),
+									onUnmount: (c, name) => {
+										registry.unmounted(c);
+										if (!/^(_st|ReactiveTextNode)$/.test(name)) unmounts.push({ name, time: performance.now() });
+									},
+									onError: (error, info) =>
+										errors.add(info.phase, error, {
+											...(info.name ? { name: info.name } : {}),
+											component: weak(info.component),
+											...(info.path ? { path: info.path } : {}),
+										}),
+									onEvent: e => {
+										domEvents++;
+										errors.eventStarted(e);
+									},
 								},
 							);
 						} catch (err) {
@@ -182,6 +258,14 @@ function install() {
 			version: __PDO_VERSION__,
 			asyncTree: state.reusedExistingHook,
 			hookNames,
+			errors: errorBuffer,
+			hmr,
+			unmounts,
+			requests,
+			requestSource: errors.requestSource,
+			consoleLog,
+			waitForUpdate,
+			lastUpdate: hmrLog.lastUpdate,
 		});
 	}
 
