@@ -165,6 +165,19 @@ function cssString(value: string): string {
 }
 
 /** A selector `interact` can use, preferring stable attributes, then unique text. */
+/** Innermost elements whose text, aria-label or button value is exactly `text`. */
+function countExactText(text: string): number {
+	const wanted = text.toLowerCase();
+	const matches: Element[] = [];
+	const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+	for (let node = walker.nextNode() as Element | null; node; node = walker.nextNode() as Element | null) {
+		if (node.closest("preact-devtools-overlay, script, style, template")) continue;
+		const label = ((node as HTMLElement).innerText ?? node.textContent ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+		if (label === wanted || node.getAttribute("aria-label")?.toLowerCase() === wanted) matches.push(node);
+	}
+	return matches.filter(el => !matches.some(other => other !== el && el.contains(other))).length;
+}
+
 export function selectorFor(el: Element): string {
 	const testid = el.getAttribute("data-testid");
 	if (testid) return `[data-testid=${cssString(testid)}]`;
@@ -176,11 +189,13 @@ export function selectorFor(el: Element): string {
 		return `${el.localName}[name=${cssString(name)}]`;
 	}
 	const text = ((el as HTMLElement).innerText ?? el.textContent ?? "").trim().replace(/\s+/g, " ");
+	// text= only when no other element has that exact text ("Add" on every
+	// card would only ever click the first).
 	if (text && text.length <= 40) {
 		try {
-			if (findElement(`text=${text}`) === el) return `text=${text}`;
+			if (findElement(`text=${text}`) === el && countExactText(text) === 1) return `text=${text}`;
 		} catch {
-			// not unique
+			// no match
 		}
 	}
 	const label = (el as HTMLInputElement).labels?.[0];
@@ -224,9 +239,15 @@ export function snapshotDom(
 	let shape = "";
 	let repeats = 0;
 	let shown = 0;
+	// The first few collapsed rows, so they can be targeted too.
+	let collapsed: string[] = [];
 	const flush = () => {
-		if (repeats > 0) lines.push(`  … ${repeats} more like the line above`);
+		if (repeats > 0) {
+			const more = repeats > collapsed.length ? ", …" : "";
+			lines.push(`  … ${repeats} more like the line above: ${collapsed.join(", ")}${more}`);
+		}
 		repeats = 0;
+		collapsed = [];
 	};
 	for (const el of elements) {
 		const tag = el.localName;
@@ -249,6 +270,10 @@ export function snapshotDom(
 		const rowShape = `${tag}|${owner?.replace(/ #\d+$/, "")}|${bits.filter(b => !b.startsWith("aria-label") && !b.startsWith("value")).join(",")}|${text.length > 0}`;
 		if (rowShape === shape && /^(button|a|li|input)$/.test(tag)) {
 			repeats++;
+			if (collapsed.length < 3) {
+				const what = text ? cssString(text.length > 30 ? `${text.slice(0, 30)}…` : text) : tag;
+				collapsed.push(`${what} → ${selectorFor(el)}`);
+			}
 			continue;
 		}
 		flush();

@@ -350,9 +350,9 @@ describe("agent diagnostics", () => {
 		await wait(1100);
 		const text = (await api.afterEdit({ timeout: 10, settle: 5, format: "text" })) as string;
 		expect(text).toMatch(/^HMR update applied \(\/src\/spinner\.tsx\)/);
-		const current = text.slice(text.indexOf("Problems since:")).split("Last seen before")[0];
+		const current = text.slice(text.indexOf("Problems since:")).split("Possibly fixed")[0];
 		expect(current).not.toContain("Render loop");
-		expect(text).toMatch(/Last seen before the latest code change[\s\S]*Render loop: Spinner/);
+		expect(text).toMatch(/Possibly fixed: not seen since the latest code change[\s\S]*- was: Render loop: Spinner/);
 		// The renders before and after the update didn't merge into one line.
 		expect(api.getRenders({ target: "Spinner", format: "text" })).toMatch(/×\d+[^\n]*\n— \[\d+\] HMR update: \/src\/spinner\.tsx —\n[^\n]*×\d+/);
 	});
@@ -394,5 +394,32 @@ describe("agent diagnostics", () => {
 		preact.render(h(List, null), container);
 		const summary = api.getRenders({ since: mark, format: "summary" }) as string;
 		expect(summary).toMatch(/Item #\d+: 2 renders \(props 2; changed: onDelete: new function each time, same value\)/);
+	});
+
+	it("lists leaks created before the latest edit as possibly fixed", async () => {
+		const { client, preact, hooks, signals, api } = env;
+		const { h } = preact;
+		const handlers = new Map<string, (data: any) => void>();
+		client.watchHmr({ on: (event, cb) => void handlers.set(event, cb) });
+		const tick = signals.signal(0);
+		let started = 0;
+		function Logger() {
+			hooks.useEffect(() => {
+				started++;
+				signals.effect(() => void tick.value);
+			}, []);
+			return null;
+		}
+		preact.render(h(Logger, null), container);
+		await vi.waitFor(() => expect(started).toBe(1));
+		preact.render(null, container);
+		expect(api.getProblems({ format: "text" })).toMatch(/\d+\. \[warning\] Logger: 1 effect still running/);
+		const payload = { updates: [{ type: "js-update", path: "/src/logger.tsx" }] };
+		handlers.get("vite:beforeUpdate")!(payload);
+		handlers.get("vite:afterUpdate")!(payload);
+		await wait(80);
+		const text = api.getProblems({ format: "text" }) as string;
+		expect(text).toMatch(/Possibly fixed[\s\S]*- was: Logger: 1 effect still running/);
+		expect(text.split("Possibly fixed")[0]).not.toContain("Logger");
 	});
 });

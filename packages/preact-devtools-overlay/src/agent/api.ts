@@ -849,17 +849,31 @@ export function createAgentApi(deps: AgentApiDeps) {
 			});
 		}
 
-		// Leaks (current state, not tied to a cursor).
+		// Leaks (current state, not tied to a cursor). Leaked effects keep
+		// running after an edit fixes the code, until the page reloads: ones all
+		// created before the latest code change may be fixed.
 		if (deps.registry?.installed) {
+			const change = deps.lastUpdate?.() ?? null;
 			for (const leak of getLeaks() as any[]) {
+				const old = change && leak.lastCreated < change.value.time;
 				problems.push({
+					...(old ? { stale: true } : {}),
 					kind: "leak",
 					severity: "warning",
 					title:
 						leak.problem === "outlived-component"
 							? `${leak.owner.name}${leak.instances ? ` (${leak.instances} unmounted instances)` : ""}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} still running after it unmounted${leak.inEffect ? " (created in its useEffect, never disposed)" : ""}`
 							: `${leak.owner.name}: ${leak.count} ${leak.kind}${leak.count === 1 ? "" : "s"} created on re-renders`,
-					...(leak.names.length ? { detail: `Names: ${leak.names.join(", ")}` } : {}),
+					...(leak.names.length || old
+						? {
+								detail: [
+									leak.names.length ? `Names: ${leak.names.join(", ")}` : "",
+									old ? "All created before the latest code change; leaked effects keep running until the page reloads." : "",
+								]
+									.filter(Boolean)
+									.join(" "),
+							}
+						: {}),
 					target: target(leak.owner.id, leak.owner.name),
 					count: leak.count,
 					seq: 0,
@@ -887,7 +901,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 				{ n: number; ms: number; reasons: Map<string, number>; changed: Map<string, string | null>; wasted: number }
 			>();
 			for (const c of rows) {
-				if (!inside(r, c)) continue;
+				// memo()'s wrapper isn't a second component's worth of work.
+				if (!inside(r, c) || /^Memo\(/.test(c.name)) continue;
 				const g = children.get(c.name) ?? { n: 0, ms: 0, reasons: new Map(), changed: new Map(), wasted: 0 };
 				const n = c.repeat ?? 1;
 				g.n += n;
@@ -972,8 +987,10 @@ export function createAgentApi(deps: AgentApiDeps) {
 					: "No current problems.",
 			];
 			if (stale.length) {
+				// History, one line each: not to be read as failing now.
+				const change = `${latest!.value.kind === "full-reload" ? "full reload" : "HMR update"} [${latest!.seq}]${latest!.value.files.length ? `: ${latest!.value.files.join(", ")}` : ""}`;
 				out.push(
-					`\nLast seen before the latest code change (${latest!.value.kind === "full-reload" ? "full reload" : "HMR update"} [${latest!.seq}]: ${latest!.value.files.join(", ") || "?"}), so possibly fixed. Re-check with since=${latest!.seq}:\n${stale.map((p, i) => item(p, current.length + i)).join("\n")}`,
+					`\nPossibly fixed: not seen since the latest code change (${change}). Re-check with since=${latest!.seq}, or reload:\n${stale.map(p => `- was: ${p.title}`).join("\n")}`,
 				);
 			}
 			return out.join("\n");
@@ -1005,7 +1022,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 			update.kind === "error"
 				? `Vite error after the edit${update.files.length ? ` (${update.files.join(", ")})` : ""}.`
 				: update.kind === "reload"
-					? `The page did a full reload after the edit (${files}), so its state was reset.`
+					? `The page did a full reload after the edit${update.files.length ? ` (${files})` : " (Vite didn't say which file: an edit outside the module graph's HMR boundaries, or dependencies it re-optimized)"}, so its state was reset.`
 					: `HMR update applied (${several}${files}).`;
 		// From the update on: renders before it were the old code's.
 		return report(update.seq, head, opts.format, { update }, `the update [${update.seq}]`);
@@ -1364,6 +1381,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 			inEffect?: boolean;
 			/** Unmounted instances of the component in this row (one row for them all). */
 			instances?: number;
+			/** performance.now() when the newest of them was created. */
+			lastCreated: number;
 		};
 		const groups = new Map<string, Leak>();
 		const instancesOf = new Map<Leak, Set<number>>();
@@ -1425,6 +1444,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 						kind,
 						count: 0,
 						names: [],
+						lastCreated: 0,
 						...(problem === "created-on-rerender"
 							? { rerenders: { creating: own.rerendersWithCreation, total: own.rerenders } }
 							: {}),
@@ -1432,6 +1452,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 					groups.set(key, leak);
 				}
 				leak.count++;
+				leak.lastCreated = Math.max(leak.lastCreated, Math.round(entry.created));
 				if (entry.inEffect) leak.inEffect = true;
 				if (own.unmounted) {
 					let set = instancesOf.get(leak);

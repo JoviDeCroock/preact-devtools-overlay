@@ -350,6 +350,7 @@ describe("agent API", () => {
 				kind: "effect",
 				count: 4,
 				names: ["leakyEffect"],
+				lastCreated: expect.any(Number),
 				rerenders: { creating: 4, total: 4 },
 			},
 		]);
