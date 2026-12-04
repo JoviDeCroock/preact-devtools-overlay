@@ -15,6 +15,7 @@ import { signalName, toAgentValue, type ValueLimits } from "./values.js";
 import type { Change, EffectRun, RenderCause, RenderLogEntry, RenderReason } from "./render-types.js";
 import type { RenderContext } from "./registry.js";
 import { consumedContexts } from "./contexts.js";
+import { depNames } from "./deps.js";
 
 export type { Change, EffectRun, RenderCause, RenderLogEntry, RenderReason };
 
@@ -110,7 +111,6 @@ export interface RenderInstrumentation {
  * devtools adapter installed its own hooks (`hook.attachPreact`).
  */
 const WRAPPED = Symbol("preact-devtools-overlay:effect");
-const DEPS_NAMES = Symbol.for("preact-devtools-overlay.deps");
 
 /** The effect running right now, while it may set state. */
 interface RunningEffect {
@@ -119,11 +119,6 @@ interface RunningEffect {
 	component: object;
 }
 
-/** Names of an effect's dependencies, from the Vite plugin's `__pdoDeps()`. */
-function depNames(deps: unknown): string[] | undefined {
-	const names = deps && typeof deps === "object" ? (deps as any)[DEPS_NAMES] : undefined;
-	return Array.isArray(names) ? names : undefined;
-}
 
 /** Start of a function's source, whitespace collapsed. */
 function sourceOf(fn: unknown, max = 80): string | undefined {
