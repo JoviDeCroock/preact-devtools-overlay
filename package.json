@@ -12,6 +12,7 @@
 		"sync-upstream": "node scripts/sync-upstream.mjs",
 		"check-upstream": "node scripts/sync-upstream.mjs --check",
 		"update-patches": "node scripts/sync-upstream.mjs --update-patches",
+		"use-preact": "node scripts/use-preact.mjs",
 		"test:types": "pnpm --filter preact-devtools-overlay test:types",
 		"changeset": "changeset",
 		"version": "changeset version",
