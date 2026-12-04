@@ -275,6 +275,7 @@ export function instrumentRenders(
 		if (rendering) {
 			rendering.component = null;
 			rendering.name = null;
+			rendering.path = null;
 		}
 	};
 
@@ -335,6 +336,8 @@ export function instrumentRenders(
 					}
 					rendering.component = c;
 					rendering.name = name;
+					// Only computed when something asks (a signal created on a first render).
+					rendering.path = () => ownerPath(vnode);
 					if (prevRender) prevRender(vnode, parent);
 					return;
 				}

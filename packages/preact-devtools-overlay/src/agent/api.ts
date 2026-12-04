@@ -897,15 +897,15 @@ export function createAgentApi(deps: AgentApiDeps) {
 				row.prevKey !== row.key
 					? `its key changed (${JSON.stringify(row.prevKey)} → ${JSON.stringify(row.key)})`
 					: "its key stayed the same: is the component type (or a parent's) created during render?";
+			const created = signalsPerMount(row.path);
 			problems.push({
 				kind: "remount",
 				severity: "warning",
 				title: `${row.name} was unmounted and mounted again ${count}× (state lost each time)`,
-				detail: `${row.path}: ${why}`,
+				detail: `${row.path}: ${why}${created ? ` ${created}` : ""}`,
 				target: target(row.id, row.name),
 				count,
 				seq: row.seq,
-				next: "get_remounts",
 			});
 		}
 
@@ -1576,6 +1576,36 @@ export function createAgentApi(deps: AgentApiDeps) {
 				.join("\n");
 		}
 		return list;
+	}
+
+	/**
+	 * Signals a component created on first renders, across its instances:
+	 * with remounts, state that starts over on every mount. Evidence only:
+	 * useSignal() in a remounting component does the same as signal() in
+	 * render.
+	 */
+	function signalsPerMount(path: string): string | null {
+		const found: string[] = [];
+		for (const [name, m] of deps.registry?.mountCreations ?? []) {
+			if (m.instances < 2 || TEXT_COMPONENTS.has(name)) continue;
+			// The remounted component, or one inside it.
+			const at = [...m.paths].find(p => p === path || p.startsWith(`${path} > `));
+			if (!at) continue;
+			const names = new Set<string>();
+			for (const { entry, obj } of deps.registry!.live()) {
+				if (entry.kind !== "signal" || entry.owner?.name !== name || entry.createdOnRerender) continue;
+				const n = signalName(obj);
+				if (n) names.add(n);
+				if (names.size >= 5) break;
+			}
+			const who = at === path ? "Its" : `${at.slice(path.length + 3)}:`;
+			found.push(
+				`${who} ${m.instances} mounts created ${m.created} signal${m.created === 1 ? "" : "s"}${names.size ? ` (${[...names].join(", ")})` : ""} on their first render`,
+			);
+			if (found.length >= 3) break;
+		}
+		if (!found.length) return null;
+		return `${found.join("; ")}: that state starts over with each mount. It would also hide a signal() created in render (instead of useSignal()), which only shows on re-renders: check again once this stops remounting.`;
 	}
 
 	function getRemounts(opts: { since?: number; last?: number; format?: Format } = {}) {

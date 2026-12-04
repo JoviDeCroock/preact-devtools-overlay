@@ -66,6 +66,8 @@ export interface RenderContext {
 	suspended: number;
 	/** The component whose effect callback is running, if any. */
 	effectOwner?: { component: object; name: string } | null;
+	/** Owner path of the rendering component ("App > List > Item"). */
+	path?: (() => string) | null;
 }
 
 export function createRenderContext(): RenderContext {
@@ -90,6 +92,14 @@ export class SignalRegistry {
 	installed = false;
 	/** Number of entries dropped because the registry was full. */
 	dropped = 0;
+	/**
+	 * By component name: instances whose first render created signals or
+	 * computeds, and how many. Counted at creation, so it survives garbage
+	 * collection: a component that remounts all the time creates its state
+	 * on every mount, which the re-render test can't see.
+	 */
+	readonly mountCreations = new Map<string, { instances: number; created: number; paths: Set<string> }>();
+	#mountCounted = new WeakSet<object>();
 	/**
 	 * > 0 while a signal gains a subscriber. `@preact/signals-debug` creates
 	 * a watcher effect per signal then; it belongs to the signal, not to the
@@ -248,6 +258,24 @@ export class SignalRegistry {
 			}
 		} else if (component) {
 			owner = this.#owners.get(component) ?? null;
+			if (firstRender && kind === "signal") {
+				const name = this.rendering.name ?? "Anonymous";
+				let m = this.mountCreations.get(name);
+				if (!m) this.mountCreations.set(name, (m = { instances: 0, created: 0, paths: new Set() }));
+				if (!this.#mountCounted.has(component)) {
+					this.#mountCounted.add(component);
+					m.instances++;
+					if (m.paths.size < 5) {
+						try {
+							const path = this.rendering.path?.();
+							if (path) m.paths.add(path);
+						} catch {
+							// ignore
+						}
+					}
+				}
+				m.created++;
+			}
 			if (!owner) {
 				owner = {
 					seq: ++this.#ownerSeq,

@@ -224,6 +224,35 @@ describe("agent diagnostics", () => {
 		).rejects.toThrow(/^Step 2 failed: No element matches "#nope" \(after: Typed "x" into/);
 	});
 
+	it("says which signals a remounting subtree creates on every mount", async () => {
+		const { preact, signals, api } = env;
+		const { h } = preact;
+		const tick = signals.signal(0);
+		function ClickCounter() {
+			// The bug a remount hides: a new signal on every render.
+			const clicks = signals.signal(0, { name: "clicks" });
+			return h("button", { onClick: () => clicks.value++ }, clicks);
+		}
+		function Dashboard() {
+			const seconds = tick.value;
+			// A component type created during render: replaced on every render.
+			const Panel = ({ children }: { children: any }) => h("section", null, children);
+			return h("main", null, h("p", null, seconds), h(Panel, null, h(ClickCounter, null)));
+		}
+		preact.render(h(Dashboard, null), container);
+		for (let i = 1; i <= 4; i++) {
+			tick.value = i;
+			await wait(20);
+		}
+		const remount = (api.getProblems() as any[]).find(p => p.kind === "remount" && /^Panel /.test(p.title));
+		expect(remount).toBeDefined();
+		expect(remount.detail).toMatch(
+			/ClickCounter: [5-9] mounts created [5-9] signals \(clicks\) on their first render: that state starts over with each mount\. It would also hide a signal\(\) created in render/,
+		);
+		expect(remount).not.toHaveProperty("next");
+		preact.render(null, container);
+	});
+
 	it("reports duplicate keys once, on the commit and interact step that made them", async () => {
 		const { preact, hooks, api } = env;
 		const { h } = preact;
