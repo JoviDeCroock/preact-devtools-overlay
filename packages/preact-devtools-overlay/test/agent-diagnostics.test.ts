@@ -89,6 +89,26 @@ describe("agent diagnostics", () => {
 		expect(api.getRenders({ since, format: "summary" })).toContain("1 with no observed DOM mutations");
 	});
 
+	it.each([2, 257])("ignores one server text node split into %i matching VNodes", count => {
+		const { preact, api } = env;
+		const text = "x".repeat(count);
+		container.innerHTML = "<p>" + text + "</p>";
+		expect(container.firstChild!.childNodes).toHaveLength(1);
+		const since = api.mark();
+		preact.hydrate(preact.h("p", null, ...Array(count).fill("x")), container);
+		expect(container.firstChild!.childNodes).toHaveLength(count);
+		expect(container.textContent).toBe(text);
+		expect(api.getRootIssues({ since })).toEqual([]);
+	});
+
+	it("reports changed text within the shared prefix even when hydration splits the server node", () => {
+		const { preact, api } = env;
+		container.innerHTML = "<p>" + "x".repeat(257) + "</p>";
+		const since = api.mark();
+		preact.hydrate(preact.h("p", null, "y", ...Array(256).fill("x")), container);
+		expect(api.getRootIssues({ since })).toMatchObject([{ kind: "hydration", detail: expect.stringContaining('rendered "y') }]);
+	});
+
 	it("shows the initial text difference and ignores matching markup", () => {
 		const { preact, api } = env;
 		const since = api.mark();

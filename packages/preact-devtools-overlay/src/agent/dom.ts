@@ -77,17 +77,19 @@ function initialText(parent: Element) {
 	let text = "";
 	for (let i = 0; i < 256 && text.length < 4096; i++) {
 		const node = walker.nextNode();
-		if (!node) break;
+		if (!node) return { text, truncated: false };
 		if (!node.parentElement?.closest("script,style,textarea")) text += node.nodeValue?.slice(0, 4096 - text.length) ?? "";
 	}
-	return text;
+	return { text, truncated: walker.nextNode() !== null };
 }
 
 export function compareInitialText(parent: Element, hydrating: boolean): () => RootIssue | undefined {
-	const before = initialText(parent);
+	const { text: before, truncated: beforeCut } = initialText(parent);
 	return () => {
-		const after = initialText(parent);
-		if (before === after) return;
+		const { text: after, truncated: afterCut } = initialText(parent);
+		// Splitting merged text can exhaust the node budget on only one
+		// side. An unread suffix is not evidence that the text changed.
+		if (before === after || (afterCut && before.startsWith(after)) || (beforeCut && after.startsWith(before))) return;
 		let i = 0;
 		while (before[i] === after[i]) i++;
 		const snippet = (s: string) => JSON.stringify(s.slice(Math.max(0, i - 30), i + 70));
