@@ -8,6 +8,7 @@
  */
 import { Fragment, render } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { mutationText } from "../agent/render-types.js";
 import type { AgentApi } from "../agent/api.js";
 import { createStyleElement } from "../styles-registry.js";
 import { openInEditor, canOpenInEditor } from "../editor.js";
@@ -64,6 +65,8 @@ interface Snapshot {
 		renders: Json[];
 	} | null;
 	renders: Json[];
+	effects: Json[];
+	issues: Json[];
 	remounts: Json[];
 	leaks: Json[];
 	signals: Json[];
@@ -85,6 +88,8 @@ function take(api: AgentApi, focus: number | null): Snapshot {
 	return {
 		selected,
 		renders: (api.getRenders({ last: 40 }) as Json[]).slice().reverse(),
+		effects: api.getEffects({ last: 40 }) as Json[],
+		issues: api.getRootIssues({ last: 10 }),
 		remounts: (api.getRemounts({ last: 20 }) as Json[]).slice().reverse(),
 		leaks: api.getLeaks() as Json[],
 		signals: api.getSignals({ limit: 150 }) as Json[],
@@ -104,7 +109,8 @@ function short(value: unknown, max = 60): string {
 
 function changesOf(r: Json): string {
 	const all = [...(r.signals ?? []), ...(r.hooks ?? []), ...(r.state ?? []), ...(r.props ?? []), ...(r.context ?? [])];
-	return all.map((c: Json) => `${c.key}: ${short(c.prev, 30)} → ${short(c.next, 30)}`).join(", ");
+	const values = all.map((c: Json) => `${c.key}: ${short(c.prev, 30)} → ${short(c.next, 30)}`).join(", ");
+	return [values, r.mutations && mutationText(r.mutations)].filter(Boolean).join(" · ");
 }
 
 interface CompProps {
@@ -285,6 +291,33 @@ function Insights({ api, bridge, visible }: { api: AgentApi; bridge: InsightsBri
 						))}
 					</ul>
 				)}
+			</details>
+
+			{snap.issues.length > 0 && (
+				<details open>
+					<summary><h2>Root diagnostics</h2></summary>
+					<ul>
+						{snap.issues.map(r => (
+							<li key={r.seq}><strong>{r.title}</strong> {r.detail}</li>
+						))}
+					</ul>
+				</details>
+			)}
+
+			<details>
+				<summary>
+					<h2>Effects</h2>
+					<span class="count">execution order</span>
+				</summary>
+				{!snap.effects.length && <p class="empty">No effects recorded.</p>}
+				<ul>
+					{snap.effects.map(r => (
+						<li key={r.seq}>
+							<span class="muted">{Math.round(r.time)}ms</span>{" "}
+							{link(r.id, r.name)} <span class="mono">{r.hook} {r.phase}</span>
+						</li>
+					))}
+				</ul>
 			</details>
 
 			<details open={snap.remounts.length > 0}>

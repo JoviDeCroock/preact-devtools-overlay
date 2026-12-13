@@ -473,24 +473,24 @@ export const TOOLS: ToolDef[] = [
 		name: "get_renders",
 		title: "Render log",
 		description:
-			"Renders since page load: commit, reason and changed values, effects run, and which effect set the state. Repeats collapse to ×N. Use with mark/since to see what one action caused; format summary gives one line per component.",
+			"Render reasons, DOM mutations and scheduled effects. Use format effects for actual setup and cleanup in order, or summary for counts by component.",
 		inputSchema: schema({
 			since: SINCE,
 			last: { type: "integer", minimum: 1, description: "Default without since: 50." },
 			target: { type: "string", description: TARGET_DESCRIPTION },
-			format: { type: "string", enum: ["text", "json", "summary"] },
+			format: { type: "string", enum: ["text", "json", "summary", "effects"] },
 		}),
 		readOnly: true,
 		run: (a, b) =>
 			callApi(
 				b,
-				"getRenders",
+				a.format === "effects" ? "getEffects" : "getRenders",
 				[
 					opts({
 						since: int(a.since, "since"),
 						last: int(a.last, "last"),
 						target: a.target === undefined ? undefined : toTarget(a.target),
-						format: a.format === "summary" ? "summary" : format(a),
+						format: a.format === "effects" ? "text" : a.format === "summary" ? "summary" : format(a),
 					}),
 				],
 				a.tab,

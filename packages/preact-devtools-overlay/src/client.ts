@@ -27,6 +27,8 @@ import { ComponentTree, type Remount } from "./agent/tree.js";
 import { SignalRegistry, createRenderContext } from "./agent/registry.js";
 import { describeChange, toAgentValue } from "./agent/values.js";
 import { RingBuffer } from "./agent/ring-buffer.js";
+import { trackRoots } from "./agent/dom.js";
+import type { EffectEvent, RootIssue } from "./agent/render-types.js";
 import { instrumentRenders, type RenderLogEntry } from "./agent/render-log.js";
 import { SignalsStore, watchSignalsDebug, type SignalUpdate } from "./agent/signals.js";
 import { createAgentApi, type DuplicateKeyEntry } from "./agent/api.js";
@@ -189,6 +191,9 @@ function install() {
 		const errors = createErrorLog(errorBuffer, undefined, requests, consoleLog);
 		errors.install(window);
 		const unmounts = new RingBuffer<{ name: string; time: number }>(MAX_RENDER_LOG, nextSeq);
+		const effects = new RingBuffer<EffectEvent>(MAX_RENDER_LOG, nextSeq);
+		const issues = new RingBuffer<RootIssue>(MAX_ERRORS, nextSeq);
+		const checkRoot = trackRoots(issue => issues.push(issue));
 		const duplicateKeys = new RingBuffer<DuplicateKeyEntry>(MAX_ERRORS, nextSeq);
 		let storage: Storage | null = null;
 		try {
@@ -220,6 +225,13 @@ function install() {
 								{
 									rendering,
 									hookNames,
+									preact11: /^11[.]/.test(version),
+									onRoot: (parent, vnode) => checkRoot(parent, vnode, options, version),
+									onMismatch: issue => issues.push(issue),
+									onEffect: (info, phase) => effects.push({
+										name: info.name, hook: info.label, phase,
+										time: performance.now(), component: weak(info.component),
+									}),
 									onRerender: c => registry.rerendered(c),
 									onUnmount: (c, name) => {
 										registry.unmounted(c);
@@ -270,6 +282,8 @@ function install() {
 			hookNames,
 			errors: errorBuffer,
 			duplicateKeys,
+			effects,
+			issues,
 			hmr,
 			unmounts,
 			requests,

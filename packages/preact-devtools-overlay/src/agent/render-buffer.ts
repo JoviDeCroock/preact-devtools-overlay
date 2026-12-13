@@ -30,6 +30,7 @@ function safe(value: unknown): string {
 function signature(e: RenderLogEntry, withValues: boolean): string {
 	return [
 		e.name,
+		e.mutations ? [e.mutations.text, e.mutations.attributes, e.mutations.children].join(",") : "",
 		e.reasons.join("+"),
 		changeKeys(e.signals, withValues),
 		changeKeys(e.hooks, withValues),

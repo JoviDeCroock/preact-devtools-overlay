@@ -138,6 +138,7 @@ describe("MCP server", () => {
 		expect(JSON.parse(inspect.result.content[0].text)).toEqual({ id: 2, name: "Counter" });
 
 		await handle(rpc(3, "tools/call", { name: "get_renders", arguments: { since: "42", target: "TodoItem", format: "json" } }));
+		await handle(rpc(10, "tools/call", { name: "get_renders", arguments: { since: 42, format: "effects" } }));
 		await handle(rpc(4, "tools/call", { name: "get_problems", arguments: { component: "#7", since: 3 } }));
 		const mark: any = await handle(rpc(5, "tools/call", { name: "mark" }));
 		expect(mark.result.content[0].text).toBe("since: 42");
@@ -148,6 +149,7 @@ describe("MCP server", () => {
 			{ method: "getTree", args: [{ depth: 2, format: "text" }] },
 			{ method: "inspect", args: [2, { format: "text" }], tab: "/settings" },
 			{ method: "getRenders", args: [{ since: 42, target: "TodoItem", format: "json" }] },
+			{ method: "getEffects", args: [{ since: 42, format: "text" }] },
 			{ method: "getProblems", args: [{ since: 3, component: 7, format: "text" }] },
 			{ method: "mark", args: [] },
 			{ method: "inspect", args: ["Counter", { hooks: false, format: "json" }] },

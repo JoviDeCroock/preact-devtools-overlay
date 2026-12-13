@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { trackRoots } from "../src/agent/dom";
 import { nameDeps } from "../src/agent/deps";
 
 /** Like agent-api.test.ts: client first, then Preact (once per file). */
@@ -34,6 +35,108 @@ describe("agent diagnostics", () => {
 		container.remove();
 	});
 
+	it("records actual layout and passive callbacks through replacement and unmount", async () => {
+		const { preact, hooks, api } = env;
+		const calls: string[] = [];
+		function Watched({ n }: { n: number }) {
+			function observe(label: string) {
+				calls.push(label + " setup");
+				return () => { calls.push(label + " cleanup"); };
+			}
+			hooks.useLayoutEffect(() => observe("useLayoutEffect[0]"), [n]);
+			hooks.useEffect(() => observe("useEffect[1]"), [n]);
+			return null;
+		}
+		const since = api.mark();
+		const log = () => (api.getEffects({ since, target: "Watched" }) as any[]).map(r => r.hook + " " + r.phase);
+		preact.render(preact.h(Watched, { n: 1 }), container);
+		expect(log()).toEqual(["useLayoutEffect[0] setup"]);
+		await vi.waitFor(() => expect(calls).toHaveLength(2));
+		preact.render(preact.h(Watched, { n: 1 }), container);
+		expect(log()).toEqual(calls);
+		preact.render(preact.h(Watched, { n: 2 }), container);
+		await vi.waitFor(() => expect(calls).toHaveLength(6));
+		preact.render(null, container);
+		// Preact 11 defers passive unmount cleanup until after paint.
+		await vi.waitFor(() => expect(calls).toHaveLength(8));
+		expect(log()).toEqual(calls);
+		expect(api.getEffects({ since, target: "Other" })).toEqual([]);
+		expect(api.getEffects({ since, last: 1, format: "text" })).toContain("cleanup");
+		expect(api.getEffects({ since: api.mark() })).toEqual([]);
+	});
+
+	it("measures synchronous DOM records, including child changes, with separate quiet renders", () => {
+		const { preact, api } = env;
+		const { h, render } = preact;
+		function Label({ n }: { n: number }) {
+			return h("span", { title: String(n) }, String(n));
+		}
+		function Frame({ n }: { n: number }) {
+			return h("div", null, h(Label, { n }), h(Label, { n: 0 }), n ? h("i", null) : null);
+		}
+		render(h(Frame, { n: 0 }), container);
+		const since = api.mark();
+		render(h(Frame, { n: 1 }), container);
+		render(h(Frame, { n: 1 }), container);
+		const rows = api.getRenders({ since, target: "Frame" }) as any[];
+		expect(rows.map(r => r.mutations)).toEqual([
+			{ text: 1, attributes: 1, children: 1 },
+			{ text: 0, attributes: 0, children: 0 },
+		]);
+		const children = api.getRenders({ since, target: "Label" }) as any[];
+		expect(children[0].mutations).toEqual({ text: 1, attributes: 1, children: 0 });
+		expect(children[1].mutations).toEqual({ text: 0, attributes: 0, children: 0 });
+		expect(api.getRenders({ since, format: "summary" })).toContain("1 with no observed DOM mutations");
+	});
+
+	it("shows the initial text difference and ignores matching markup", () => {
+		const { preact, api } = env;
+		const since = api.mark();
+		container.innerHTML = "<p>server</p>";
+		preact.hydrate(preact.h("p", null, "client"), container);
+		expect(api.getProblems({ since })).toContainEqual(expect.objectContaining({
+			kind: "hydration", detail: 'Existing "server" → rendered "client"',
+		}));
+		const other = document.createElement("div");
+		other.innerHTML = "<p>same</p>";
+		const later = api.mark();
+		preact.hydrate(preact.h("p", null, "same"), other);
+		expect(api.getRootIssues({ since: later })).toEqual([]);
+		preact.render(null, other);
+	});
+
+	it("retains preact/debug and shows a single structured mismatch with the owner", () => {
+		const { preact, api } = env;
+		const since = api.mark();
+		const error = vi.spyOn(console, "error");
+		try {
+			function Greeting() { return preact.h("p", null, "client"); }
+			container.innerHTML = "<strong>server</strong>";
+			preact.hydrate(preact.h(Greeting, null), container);
+			expect(error).toHaveBeenCalledOnce();
+			const reports = api.getProblems({ since }) as any[];
+			expect(reports.filter(r => r.severity !== "info")).toEqual([expect.objectContaining({
+				kind: "hydration", title: expect.stringContaining("Greeting"), detail: "Expected <p>, found strong",
+			})]);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	it("only warns for different copies sharing a live root, even at the same version", () => {
+		const report = vi.fn();
+		const check = trackRoots(report);
+		const a = {}, b = {}, other = {};
+		check(container, {}, a, "10");
+		check(other, {}, b, "11");
+		check(container, {}, a, "10");
+		check(container, null, a, "10");
+		check(container, {}, b, "11");
+		expect(report).not.toHaveBeenCalled();
+		check(container, {}, a, "11");
+		expect(report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: "runtime-conflict" }));
+	});
+
 	it("collapses a render loop and explains it: effect, unstable dependency, state it sets", async () => {
 		const { preact, hooks, api } = env;
 		const { h } = preact;
@@ -65,7 +168,7 @@ describe("agent diagnostics", () => {
 
 		const text = api.getRenders({ since: mark, target: "Results", format: "text" }) as string;
 		expect(text).toMatch(/×\d+ \(commits \d+–\d+ in [\d.]+m?s, (identical|values vary)\) ← set by its own useEffect\[1\]/);
-		expect(text).toContain("ran useEffect[1] (deps changed: options: new object, same value)");
+		expect(text).toContain("scheduled useEffect[1] (deps changed: options: new object, same value)");
 
 		const problems = api.getProblems({ since: mark, format: "text" }) as string;
 		expect(problems).toMatch(/\[error\] Render loop: Results #\d+ rendered \d+×/);
@@ -539,6 +642,29 @@ describe("agent diagnostics", () => {
 			spy.mockRestore();
 		}
 		expect(api.getConsole({ since: mark, format: "text" })).toMatch(/^\[\d+\] log: \[stats\] updated ×2$/);
+	});
+
+	it("waits for passive cleanup before reporting an undisposed signal effect", async () => {
+		const { preact, hooks, signals, api } = env;
+		const tick = signals.signal(0);
+		let cleaned = false;
+		let dispose: (() => void) | undefined;
+		function Subscription() {
+			hooks.useEffect(() => {
+				dispose = signals.effect(() => void tick.value);
+				return () => { cleaned = true; };
+			}, []);
+			return null;
+		}
+		preact.render(preact.h(Subscription, null), container);
+		await vi.waitFor(() => expect(dispose).toBeTypeOf("function"));
+		preact.render(null, container);
+		const leaked = () => (api.getLeaks() as any[]).some(l => l.owner.name === "Subscription");
+		expect(leaked()).toBe(cleaned);
+		await vi.waitFor(() => expect(cleaned).toBe(true));
+		expect(leaked()).toBe(true);
+		dispose!();
+		expect(leaked()).toBe(false);
 	});
 
 	it("finds effect() created in useEffect and never disposed", async () => {
