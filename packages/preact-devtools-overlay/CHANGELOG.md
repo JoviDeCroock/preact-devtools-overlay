@@ -1,5 +1,11 @@
 # preact-devtools-overlay
 
+## 0.3.0
+
+### Minor Changes
+
+- [#46](https://github.com/JoviDeCroock/preact-devtools-overlay/pull/46) [`c3bd7db`](https://github.com/JoviDeCroock/preact-devtools-overlay/commit/c3bd7dbc3cc5aced2e6fa6a266e9ce9e701907ca) Thanks [@JoviDeCroock](https://github.com/JoviDeCroock)! - Show observed DOM mutations, effect setup and cleanup, hydration differences and conflicting Preact roots in Insights and the agent API.
+
 ## 0.2.0
 
 ### Minor Changes
