@@ -36,6 +36,7 @@ export const BRIDGE_METHODS = [
 	"find",
 	"inspect",
 	"getRenders",
+	"getEffects",
 	"whyDidRender",
 	"mark",
 	"startRecording",

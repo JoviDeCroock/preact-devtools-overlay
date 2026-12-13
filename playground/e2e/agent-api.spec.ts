@@ -57,6 +57,7 @@ test("explains why components rendered", async ({ page }) => {
 	);
 	const lines = (text as string).split("\n");
 	expect(lines[0]).toMatch(/Counter #\d+ hooks \(count: 0 → 1\)/);
+	expect(lines[0]).toContain("DOM mutations (1 text");
 	expect(lines[1]).toMatch(/Stopwatch #\d+ state \(running: false → true\)/);
 	expect(text).toMatch(/App #\d+ signal \(todos\[0\]\.done: false → true\)/);
 	expect(text).toMatch(/TodoItem #\d+ props \(todo\.done: false → true\)/);

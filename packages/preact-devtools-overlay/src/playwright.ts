@@ -29,6 +29,8 @@ export type ProblemKind =
 	| "unstable-deps"
 	| "index-keys"
 	| "duplicate-keys"
+	| "hydration"
+	| "runtime-conflict"
 	| "remount"
 	| "leak"
 	| "slow-render";
@@ -65,6 +67,7 @@ export interface PreactRender {
 	reason: string;
 	/** Identical renders collapsed into this row, when more than one. */
 	repeat?: number;
+	mutations?: { text: number; attributes: number; children: number };
 	[key: string]: unknown;
 }
 

@@ -8,6 +8,8 @@
  * the signals it read during its last render. When it renders again, the
  * difference is the reason.
  */
+import { compareInitialText, observeRenders } from "./dom.js";
+import type { RootIssue } from "./render-types.js";
 import type { Options } from "preact";
 import type { PreactBindings } from "../../vendor/preact-devtools/src/adapter/shared/bindings";
 import type { RendererConfig } from "../../vendor/preact-devtools/src/adapter/shared/renderer";
@@ -45,6 +47,10 @@ export interface RenderObserver {
 	onEvent?(event: Event): void;
 	/** Children of one parent started sharing a key (once per new set of duplicates). */
 	onDuplicateKeys?(info: DuplicateKeys): void;
+	onEffect?(info: RunningEffect, phase: "setup" | "cleanup"): void;
+	onRoot?(parent: object, vnode: unknown): void;
+	onMismatch?(issue: RootIssue): void;
+	preact11?: boolean;
 }
 
 export interface DuplicateKeys {
@@ -197,6 +203,37 @@ export function instrumentRenders(
 	// did (`__a` is set), leave hook names out rather than wrap it.
 	const trackHookNames = typeof prevHookName !== "function";
 	let active = true;
+	const dom = observeRenders();
+	let compare: ReturnType<typeof compareInitialText> | undefined;
+	let previousMismatch: typeof o.__m;
+	let installedMismatch = false;
+	const mismatch = (vnode: any, nodes: (Node | null)[]) => {
+		if (active) {
+			compare = undefined;
+			try {
+				const available = nodes?.filter(Boolean).slice(0, 8).map(n => n!.nodeName.toLowerCase());
+				const path = ownerPath(vnode);
+				observer.onMismatch?.({
+					kind: "hydration",
+					source: "node",
+					title: "Hydration node mismatch" + (path ? " in " + path : ""),
+					detail: "Expected <" + (vnode.type ?? "#text") + ">, found " + (available?.join(", ") || "no matching nodes"),
+				});
+			} catch {
+				// Diagnostics must never interrupt hydration.
+			}
+		}
+		return previousMismatch?.(vnode, nodes);
+	};
+
+	function notifyEffect(info: RunningEffect, phase: "setup" | "cleanup") {
+		if (!active) return;
+		try {
+			observer.onEffect?.(info, phase);
+		} catch {
+			// Still run the original callback.
+		}
+	}
 
 	/**
 	 * Wraps an effect callback (hook state `_value`, mangled `__`): nothing it
@@ -211,9 +248,23 @@ export function instrumentRenders(
 			const outer = runningEffect;
 			const outerOwner = rendering?.effectOwner ?? null;
 			runningEffect = active ? info : null;
-			if (rendering && info && active) rendering.effectOwner = { component: info.component, name: info.name };
+			const cleanup = { pending: false };
+			if (rendering && info && active) rendering.effectOwner = { component: info.component, name: info.name, cleanup };
 			try {
-				return fn.apply(this, args);
+				if (info) notifyEffect(info, "setup");
+				const result = fn.apply(this, args);
+				if (!active || !info || !observer.onEffect || typeof result !== "function") return result;
+				// Passive cleanup can run after unmount. Wait for it before
+				// calling any signal effects created here leaks.
+				cleanup.pending = true;
+				return function (this: unknown, ...cleanupArgs: unknown[]) {
+					notifyEffect(info, "cleanup");
+					try {
+						return result.apply(this, cleanupArgs);
+					} finally {
+						cleanup.pending = false;
+					}
+				};
 			} finally {
 				runningEffect = outer;
 				if (rendering) {
@@ -284,6 +335,25 @@ export function instrumentRenders(
 		// that threw before it committed.
 		pending = [];
 		notRendering();
+		dom.reset();
+		compare = undefined;
+		if (active && parent?.nodeType) {
+			try {
+				observer.onRoot?.(parent, vnode);
+				// preact/debug can install its mismatch handler after attachPreact.
+				if (observer.onMismatch && !installedMismatch) {
+					previousMismatch = o.__m;
+					o.__m = mismatch;
+					installedMismatch = true;
+				}
+				const hydrating = !!(vnode?.__u & 32);
+				if (vnode != null && !parent.__k && parent.firstChild && (!observer.preact11 || hydrating)) {
+					compare = compareInitialText(parent, hydrating);
+				}
+			} catch {
+				// Ignore custom containers without standard DOM traversal.
+			}
+		}
 		if (prevRoot) prevRoot(vnode, parent);
 	};
 
@@ -309,6 +379,7 @@ export function instrumentRenders(
 						list.map((state: any) => state?.__H),
 					);
 				}
+				if (active && snapshots.has(c)) dom.begin(c, c.__P);
 				renderStart.set(c, performance.now());
 				if (rendering) {
 					const firstRender = !snapshots.has(c);
@@ -556,6 +627,9 @@ export function instrumentRenders(
 			component: hasWeakRef ? new WeakRef(c) : null,
 		};
 
+		const mutations = dom.end(c);
+		if (mutations) entry.mutations = mutations;
+
 		const cause = causes.get(c);
 		if (cause) {
 			causes.delete(c);
@@ -631,6 +705,16 @@ export function instrumentRenders(
 	};
 
 	const commit = (vnode: any, queue: any) => {
+		dom.reset();
+		if (active && compare) {
+			try {
+				const issue = compare();
+				if (issue) observer.onMismatch?.(issue);
+			} catch {
+				// The root may already be detached.
+			}
+			compare = undefined;
+		}
 		notRendering();
 		// Flush before calling on: the previous hooks run layout effects and
 		// callbacks, which can render (and commit) again.
@@ -664,6 +748,8 @@ export function instrumentRenders(
 	};
 
 	const catchError = (error: any, vnode: any, oldVNode: any, errorInfo: any) => {
+		dom.reset();
+		compare = undefined;
 		if (active && observer.onError && vnode) {
 			try {
 				// Preact calls this with the component's vnode for render and
@@ -732,6 +818,9 @@ export function instrumentRenders(
 
 	return {
 		teardown() {
+			dom.reset();
+			compare = undefined;
+			if (o.__m === mismatch) o.__m = previousMismatch;
 			if (o.__ === root) o.__ = prevRoot;
 			if (o.__b === diff) o.__b = prevDiff;
 			if (o.__r === render) o.__r = prevRender;

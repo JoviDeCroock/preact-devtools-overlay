@@ -113,7 +113,20 @@ Debugging a bug report? This loop covers most of it:
 `getNetwork()` lists `fetch()` requests (status, content type, the line that
 made it; a JSON parse error on an HTML response points here).
 `getConsole({ level })` lists console output. `getRenders({ format: "summary" })`
-gives one line per component instead of one per render.
+gives one line per component. Re-render rows include synchronous DOM mutation
+records for the component and its children when observation is available.
+Zero records can still mean property writes, listener changes or later work.
+
+Use `getEffects({ since, last, target })` or MCP `get_renders` with
+`format: "effects"` to check actual setup and cleanup order, including unmount.
+The effects on a render row are those scheduled during the render.
+
+`getRootIssues({ since })` and `getProblems()` report different Preact copies
+using one live root and show hydration tag differences. Text checks compare
+the first 4,096 characters across up to 256 text nodes, skipping scripts,
+styles and textareas. Preact 10 exposes no hydration flag at the root, so
+initial text changes there are informational and can include a first render
+over existing markup.
 
 ## Recipes
 

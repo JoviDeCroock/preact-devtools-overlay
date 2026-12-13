@@ -4,7 +4,7 @@
  * console). See AGENTS.md for recipes.
  */
 import type { ComponentTree, TreeNode } from "./tree.js";
-import type { Change, RenderLogEntry } from "./render-types.js";
+import { mutationText, type Change, type RenderLogEntry, type RootIssue, type EffectEvent } from "./render-types.js";
 import { isLibraryFrame, relativePaths, type ConsoleEntry, type ErrorEntry, type HmrEvent, type HmrResult, type NetworkEntry } from "./errors.js";
 import { countLists, listChanges, performInteraction, readTargets, snapshotDom, type Interaction } from "./interact.js";
 import type { RingBuffer } from "./ring-buffer.js";
@@ -52,6 +52,8 @@ export type ProblemKind =
 	| "unstable-deps"
 	| "index-keys"
 	| "duplicate-keys"
+	| "runtime-conflict"
+	| "hydration"
 	| "remount"
 	| "leak"
 	| "slow-render";
@@ -105,6 +107,8 @@ export interface AgentApiDeps {
 	errors?: RingBuffer<ErrorEntry>;
 	/** Children of one parent that started sharing a key, per commit. */
 	duplicateKeys?: RingBuffer<DuplicateKeyEntry>;
+	issues?: RingBuffer<RootIssue>;
+	effects?: RingBuffer<EffectEvent>;
 	hmr?: RingBuffer<HmrEvent>;
 	/** Resolves after the next HMR update or Vite error, `null` on timeout. */
 	waitForUpdate?(timeout: number, after?: number): Promise<HmrResult | null>;
@@ -151,9 +155,11 @@ Components
                                           "hook" | "signal" (path: index from inspect())
 
 Renders
+  getRootIssues({ since?, last? })         initial DOM mismatches and shared Preact roots
+  getEffects({ since?, last?, target?, format? })  effect setup and cleanup in execution order
   getRenders({ since?, last?, target?, format? })  every component render, with the reason and
                                           changed values (props, state, hooks, signals), the effects
-                                          it ran and their changed deps, and what set the state.
+                                          it scheduled, changed deps, DOM mutations and what set the state.
                                           Identical renders collapse into one line (×N).
                                           format: "summary" gives one line per component
   whyDidRender(target, { last?, format? })  the last renders of one component
@@ -382,6 +388,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 			...(e.state ? { state: e.state } : {}),
 			...(e.props ? { props: e.props } : {}),
 			...(e.context ? { context: e.context } : {}),
+			...(e.mutations ? { mutations: { ...e.mutations } } : {}),
 			...(e.effects ? { effects: e.effects } : {}),
 			...(e.cause
 				? {
@@ -432,7 +439,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 				? ` ← set by its own ${r.cause.effect}`
 				: ` ← set by ${r.cause.effect} of ${r.cause.name}${r.cause.id !== null ? ` #${r.cause.id}` : ""}`;
 		}
-		if (r.effects?.length) line += `; ran ${r.effects.map(effectText).join(", ")}`;
+		if (r.effects?.length) line += `, scheduled ${r.effects.map(effectText).join(", ")}`;
+		if (r.mutations) line += ", " + mutationText(r.mutations);
 		if (r.indexKey !== undefined) {
 			line += `; index key ${JSON.stringify(r.indexKey)}: kept its state while its props changed`;
 		}
@@ -450,6 +458,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 		type Group = {
 			name: string;
 			ids: Set<number>;
+			quiet: number;
 			count: number;
 			reasons: Map<string, number>;
 			maxMs: number;
@@ -465,12 +474,14 @@ export function createAgentApi(deps: AgentApiDeps) {
 			if (/^Memo\(/.test(r.name)) continue;
 			let g = groups.get(r.name);
 			if (!g) {
-				g = { name: r.name, ids: new Set(), count: 0, reasons: new Map(), maxMs: 0, totalMs: 0, causes: new Set(), changed: new Map() };
+				g = { name: r.name, ids: new Set(), quiet: 0, count: 0, reasons: new Map(), maxMs: 0, totalMs: 0, causes: new Set(), changed: new Map() };
 				groups.set(r.name, g);
 			}
 			const n = r.repeat ?? 1;
 			if (r.id !== null) g.ids.add(r.id);
 			g.count += n;
+			const m = r.mutations;
+			if (m && !m.attributes && !m.text && !m.children) g.quiet += n;
 			for (const reason of r.reasons ?? [r.reason]) g.reasons.set(reason, (g.reasons.get(reason) ?? 0) + n);
 			g.maxMs = Math.max(g.maxMs, r.durationMs);
 			g.totalMs += r.durationMs * n;
@@ -506,7 +517,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 							? `${g.name} ${[...g.ids].map(id => `#${id}`).join(", ")}`
 							: `${g.name} (${g.ids.size} instances)`;
 				const time = g.count > 1 ? `max ${ms(g.maxMs)}, total ${ms(g.totalMs)}` : ms(g.maxMs);
-				return `${who}: ${g.count} render${g.count === 1 ? "" : "s"} (${reasons})${causes}, ${time}`;
+				return `${who}: ${g.count} render${g.count === 1 ? "" : "s"} (${reasons})${causes}, ${time}` +
+					(g.quiet ? ", " + g.quiet + " with no observed DOM mutations" : "");
 			});
 		const out = [`${total} render${total === 1 ? "" : "s"} of ${groups.size} component${groups.size === 1 ? "" : "s"}:`, ...lines];
 		// What went away: a list losing items, a subtree replaced.
@@ -520,23 +532,42 @@ export function createAgentApi(deps: AgentApiDeps) {
 		return out.join("\n");
 	}
 
+	function forTarget<T extends { name: string; id: number | null }>(rows: T[], target?: Target) {
+		if (target === undefined) return rows;
+		// A name also matches components that have since unmounted.
+		if (typeof target === "string" && nameQuery(target)) return rows.filter(r => r.name === target);
+		const ids = new Set(findIds(target, 1000));
+		return rows.filter(r => r.id !== null && ids.has(r.id));
+	}
+
+	function getEffects(opts: { since?: number; last?: number; target?: Target; format?: Format } = {}) {
+		const last = opts.last ?? (opts.since === undefined ? 50 : undefined);
+		const events = deps.effects?.read({ since: opts.since, last: opts.target === undefined ? last : undefined }) ?? [];
+		let rows = forTarget(events.map(({ seq, value }) => ({
+			seq,
+			time: value.time,
+			name: value.name,
+			hook: value.hook,
+			phase: value.phase,
+			id: idForInstance(value.component?.deref()),
+		})), opts.target);
+		if (last !== undefined && rows.length > last) rows = rows.slice(rows.length - last);
+		if (opts.format === "text") {
+			return rows.map(r => "[" + r.seq + "] " + r.name + " " + r.hook + " " + r.phase).join("\n") || "(no effects recorded)";
+		}
+		return rows;
+	}
+
+	function getRootIssues(opts: { since?: number; last?: number } = {}) {
+		return (deps.issues?.read(opts) ?? []).map(({ seq, value }) => ({ seq, ...value }));
+	}
+
 	function getRenders(
 		opts: { since?: number; last?: number; target?: Target; format?: RenderFormat } = {},
 	) {
-		let ids: Set<number> | null = null;
-		let name: string | null = null;
-		if (opts.target !== undefined) {
-			if (typeof opts.target === "string" && nameQuery(opts.target)) {
-				// By name also matches renders of components that have unmounted since.
-				name = opts.target;
-			} else {
-				ids = new Set(findIds(opts.target, 1000));
-			}
-		}
 		const last = opts.last ?? (opts.since === undefined ? MAX_RENDERS_DEFAULT : undefined);
-		let rows = renders.read({ since: opts.since }).map(({ seq, value }) => renderToJson(seq, value, opts.since));
-		if (name !== null) rows = rows.filter(r => r.name === name);
-		if (ids !== null) rows = rows.filter(r => r.id !== null && ids!.has(r.id));
+		const entries = renders.read({ since: opts.since }).map(({ seq, value }) => renderToJson(seq, value, opts.since));
+		let rows = forTarget(entries, opts.target);
 		if (last !== undefined && rows.length > last) rows = rows.slice(rows.length - last);
 		if (opts.format === "summary") {
 			return rows.length ? rendersSummary(rows, opts.since) : "(no renders recorded)";
@@ -707,12 +738,20 @@ export function createAgentApi(deps: AgentApiDeps) {
 		const now = performance.now();
 		const target = (id: number | null, name: string) => ({ id, name });
 
+		const issues = getRootIssues({ since });
+		for (const issue of issues) {
+			const { source, ...problem } = issue;
+			problems.push({ ...problem, count: 1, severity: source === "initial-text" ? "info" : "warning" });
+		}
+
 		// Errors, grouped by kind and message.
 		const errorGroups = new Map<string, { row: ReturnType<typeof errorToJson>; count: number }>();
 		for (const row of getErrors({ since, last: 1000 }) as Array<ReturnType<typeof errorToJson>>) {
 			// preact/debug warns about duplicate keys on every render that has
 			// them: reported once below, with the step that made them.
 			if (deps.duplicateKeys && row.kind === "console.error" && DUPLICATE_KEY_WARNING.test(row.message)) continue;
+			if (row.kind === "console.error" && row.message.includes("as available DOM-node(s)") &&
+				issues.some(issue => issue.source === "node")) continue;
 			const key = `${row.kind}|${row.message}|${row.component?.name ?? ""}`;
 			const g = errorGroups.get(key);
 			if (g) {
@@ -1652,7 +1691,7 @@ export function createAgentApi(deps: AgentApiDeps) {
 				const kind = kindOf(entry, obj);
 				const disposed = isDisposed(obj);
 				let problem: Leak["problem"] | null = null;
-				if (kind === "effect" && own.unmounted && !disposed) problem = "outlived-component";
+				if (kind === "effect" && own.unmounted && !disposed && !entry.cleanup?.pending) problem = "outlived-component";
 				else if (
 					kind !== "effect" &&
 					!entry.createdOnRerender &&
@@ -2112,6 +2151,8 @@ export function createAgentApi(deps: AgentApiDeps) {
 		inspect,
 		update,
 		getRenders,
+		getEffects,
+		getRootIssues,
 		getErrors,
 		getProblems,
 		afterEdit,

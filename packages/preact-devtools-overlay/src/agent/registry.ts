@@ -52,6 +52,8 @@ export interface RegistryEntry {
 	createdOnRerender: boolean;
 	/** Created by one of the owner's effects (`useEffect` & co), not while it rendered. */
 	inEffect?: boolean;
+	/** Shared only with the creating effect, without retaining its component. */
+	cleanup?: { pending: boolean };
 	created: number;
 }
 
@@ -65,7 +67,7 @@ export interface RenderContext {
 	/** > 0 while a `useEffect` callback runs inside a render. */
 	suspended: number;
 	/** The component whose effect callback is running, if any. */
-	effectOwner?: { component: object; name: string } | null;
+	effectOwner?: { component: object; name: string; cleanup?: { pending: boolean } } | null;
 	/** Owner path of the rendering component ("App > List > Item"). */
 	path?: (() => string) | null;
 }
@@ -296,7 +298,7 @@ export class SignalRegistry {
 			kind,
 			owner,
 			createdOnRerender: !!rendering && !firstRender,
-			...(fromEffect ? { inEffect: true } : {}),
+			...(fromEffect ? { inEffect: true, cleanup: fromEffect.cleanup } : {}),
 			created: performance.now(),
 		});
 	}

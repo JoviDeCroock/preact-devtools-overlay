@@ -10,7 +10,8 @@ in a single in-page panel. No browser extension needed.
   timeline, dependency graph).
 - **Insights**: why the selected component rendered, the signals it reads,
   the provider of each context it consumes, and "Open in editor". Also
-  lists remounts (key problems), effects that outlived their component, and
+  shows DOM mutation counts, effect setup and cleanup, hydration differences,
+  shared root warnings, remounts, effects that outlived their component, and
   every signal with its readers. It follows the Components tab's selection
   and links back to it.
 - **Agent API**: the same information as data on
@@ -141,6 +142,8 @@ const since = api.mark();
 api.getRenders({ since, format: "text" });
 // [20] commit 4: TodoItem #1942 props (todo.done: false → true) 0ms
 api.getSignals({ format: "text" });       // every signal: value, subscribers, readers, creator
+api.getEffects({ since, target: "TodoItem" }); // setup and cleanup in execution order
+api.getRootIssues({ since });             // initial DOM differences and runtime conflicts
 api.getRemounts({ format: "text" });      // components remounted by unstable keys
 api.getLeaks({ format: "text" });         // effects that outlive their component
 api.update("Counter", "hook", 0, 41);     // edit state to test a hypothesis

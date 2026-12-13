@@ -27,6 +27,8 @@ export interface RenderLogEntry {
 	name: string;
 	/** Main reason; see `reasons` for all of them. */
 	reason: RenderReason;
+	/** Synchronous records during this re-render, including its subtree. */
+	mutations?: DomMutations;
 	reasons: RenderReason[];
 	props?: Change[];
 	state?: Change[];
@@ -76,4 +78,31 @@ export interface RenderCause {
 	component: WeakRef<object> | null;
 	/** The effect belongs to the component that re-rendered. */
 	self: boolean;
+}
+
+export interface DomMutations {
+	text: number;
+	attributes: number;
+	children: number;
+}
+
+export interface RootIssue {
+	kind: "hydration" | "runtime-conflict";
+	source: "node" | "initial-text" | "hydrated-text" | "renderer";
+	title: string;
+	detail: string;
+}
+
+export interface EffectEvent {
+	name: string;
+	hook: string;
+	phase: "setup" | "cleanup";
+	time: number;
+	component: WeakRef<object> | null;
+}
+
+export function mutationText(m: DomMutations): string {
+	return m.text + m.attributes + m.children === 0
+		? "no observed DOM mutations"
+		: `DOM mutations (${m.text} text, ${m.attributes} attribute, ${m.children} child list)`;
 }
