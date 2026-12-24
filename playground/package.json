@@ -10,15 +10,15 @@
 		"test:e2e": "playwright test"
 	},
 	"dependencies": {
-		"@preact/signals": "^2.11.4",
+		"@preact/signals": "^2.12.0",
 		"preact": "^11.2.0"
 	},
 	"devDependencies": {
-		"@playwright/test": "^1.65.2",
+		"@playwright/test": "^1.66.1",
 		"@preact/preset-vite": "^2.10.6",
-		"@vitejs/devtools": "^0.9.1",
+		"@vitejs/devtools": "^0.9.2",
 		"preact-devtools-overlay": "workspace:*",
-		"typescript": "^7.0.2",
-		"vite": "^8.4.1"
+		"typescript": "^7.1.2",
+		"vite": "^8.4.5"
 	}
 }
